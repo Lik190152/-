@@ -1,0 +1,20 @@
+# 编译产物
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# 测试与覆盖率
+*.cover
+coverage.txt
+coverage.html
+
+# 依赖与工具
+vendor/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
