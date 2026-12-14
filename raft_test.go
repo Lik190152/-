@@ -78,6 +78,7 @@ func (c *cluster) leaders() []*Node {
 
 func TestHandleRequestVoteUpdatesTerm(t *testing.T) {
 	n := NewNode(1, nil, nil)
+	defer n.Stop()
 
 	reply := n.HandleRequestVote(&RequestVoteArgs{Term: 2, CandidateID: 2})
 	if reply.Term != 2 || !reply.VoteGranted {
@@ -92,6 +93,7 @@ func TestHandleRequestVoteUpdatesTerm(t *testing.T) {
 
 func TestHandleRequestVoteGrantsOnlyOnce(t *testing.T) {
 	n := NewNode(1, nil, nil)
+	defer n.Stop()
 
 	if r := n.HandleRequestVote(&RequestVoteArgs{Term: 2, CandidateID: 2}); !r.VoteGranted {
 		t.Fatal("首次请求应当投票")
@@ -106,6 +108,7 @@ func TestHandleRequestVoteGrantsOnlyOnce(t *testing.T) {
 
 func TestHandleRequestVoteRejectsLowerTerm(t *testing.T) {
 	n := NewNode(1, nil, nil)
+	defer n.Stop()
 	n.HandleRequestVote(&RequestVoteArgs{Term: 5, CandidateID: 2})
 
 	reply := n.HandleRequestVote(&RequestVoteArgs{Term: 4, CandidateID: 3})
@@ -120,6 +123,8 @@ func TestSendRequestVoteOffline(t *testing.T) {
 	net := NewNetwork()
 	n1 := NewNode(1, nil, net)
 	n2 := NewNode(2, nil, net)
+	defer n1.Stop()
+	defer n2.Stop()
 	net.AddNode(n1)
 	net.AddNode(n2)
 
@@ -138,6 +143,8 @@ func TestSendAppendEntriesOffline(t *testing.T) {
 	net := NewNetwork()
 	n1 := NewNode(1, nil, net)
 	n2 := NewNode(2, nil, net)
+	defer n1.Stop()
+	defer n2.Stop()
 	net.AddNode(n1)
 	net.AddNode(n2)
 

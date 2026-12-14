@@ -16,24 +16,32 @@ type Network struct {
 	mu      sync.RWMutex
 	nodes   map[int]*Node
 	offline map[int]bool
+	group   map[int]int // 分区编号：只有同组的节点才能互相通信
+
+	dropRate float64       // 丢包率，0 表示不丢包
+	minDelay time.Duration // 最小网络延迟
+	maxDelay time.Duration // 最大网络延迟
 }
 
 // NewNetwork 创建一个空的模拟网络。
 func NewNetwork() *Network {
 	return &Network{
-		nodes:   make(map[int]*Node),
-		offline: make(map[int]bool),
+		nodes:    make(map[int]*Node),
+		offline:  make(map[int]bool),
+		group:    make(map[int]int),
+		minDelay: time.Millisecond,
+		maxDelay: 10 * time.Millisecond,
 	}
 }
 
-// 添加节点到网络
+// AddNode 将节点注册到模拟网络中。
 func (net *Network) AddNode(node *Node) {
 	net.mu.Lock()
 	defer net.mu.Unlock()
 	net.nodes[node.ID] = node
 }
 
-// 切换节点在线状态
+// SetNodeOnline 切换指定节点的在线状态。
 func (net *Network) SetNodeOnline(id int, online bool) {
 	net.mu.Lock()
 	defer net.mu.Unlock()
@@ -55,18 +63,58 @@ func (net *Network) IsOnline(id int) bool {
 	return ok && !net.offline[id]
 }
 
-// deliver 模拟一次投递：检查两端可达，然后随机延迟。
+// SetFaults 设置丢包率和网络延迟范围。传 0 丢包率表示不丢包。
+func (net *Network) SetFaults(dropRate float64, minDelay, maxDelay time.Duration) {
+	net.mu.Lock()
+	defer net.mu.Unlock()
+	net.dropRate = dropRate
+	net.minDelay = minDelay
+	net.maxDelay = maxDelay
+}
+
+// SetGroup 把节点放进指定分区。只有同组节点才能互相通信，0 是默认组。
+func (net *Network) SetGroup(id, group int) {
+	net.mu.Lock()
+	defer net.mu.Unlock()
+	if _, ok := net.nodes[id]; !ok {
+		return
+	}
+	net.group[id] = group
+}
+
+// ClearPartition 取消所有分区，所有节点恢复到同一个组。
+func (net *Network) ClearPartition() {
+	net.mu.Lock()
+	defer net.mu.Unlock()
+	net.group = make(map[int]int)
+}
+
+// deliver 模拟一次投递：检查可达性、随机延迟，并按丢包率决定是否丢掉。
 func (net *Network) deliver(from, to int) error {
 	if err := net.checkReachable(from, to); err != nil {
 		return err
 	}
-	randomDelay()
-	// RPC 是往返的，延迟期间可能被拔线，所以投递前再查一次。
-	// 想模拟"已发出的消息不受断线影响"，删掉这一行即可。
+
+	net.mu.RLock()
+	minDelay, maxDelay := net.minDelay, net.maxDelay
+	dropRate := net.dropRate
+	net.mu.RUnlock()
+
+	delay := minDelay
+	if maxDelay > minDelay {
+		delay += time.Duration(rand.Int63n(int64(maxDelay - minDelay)))
+	}
+	time.Sleep(delay)
+
+	if dropRate > 0 && rand.Float64() < dropRate {
+		return fmt.Errorf("packet dropped: %d -> %d", from, to)
+	}
+
+	// RPC 是往返的，延迟期间网络可能发生变化，所以投递前再查一次。
 	return net.checkReachable(from, to)
 }
 
-// checkReachable 检查发送方和接收方都存在且在线。
+// checkReachable 检查发送方和接收方都存在、在线，并且在同一个分区。
 func (net *Network) checkReachable(from, to int) error {
 	net.mu.RLock()
 	defer net.mu.RUnlock()
@@ -77,6 +125,9 @@ func (net *Network) checkReachable(from, to int) error {
 	}
 	if net.offline[from] || net.offline[to] {
 		return fmt.Errorf("network unreachable: %d -> %d", from, to)
+	}
+	if net.group[from] != net.group[to] {
+		return fmt.Errorf("network partition: %d -/-> %d", from, to)
 	}
 	return nil
 }
@@ -101,10 +152,4 @@ func (net *Network) SendAppendEntries(from, to int, args *AppendEntriesArgs) (*A
 	receiver := net.nodes[to]
 	net.mu.RUnlock()
 	return receiver.HandleAppendEntries(args), nil // 锁已释放，再进节点锁
-}
-
-// 模拟网络延迟 1~10 毫秒
-func randomDelay() {
-	delay := rand.Intn(10) + 1
-	time.Sleep(time.Duration(delay) * time.Millisecond)
 }

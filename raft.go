@@ -19,7 +19,7 @@ const (
 	Leader
 )
 
-// 角色转字符串，方便打印
+// String 返回角色的可读名称。
 func (r NodeRole) String() string {
 	switch r {
 	case Follower:
@@ -42,8 +42,10 @@ type RequestVoteArgs struct {
 	// 候选人的当前任期号。
 	// 接收方会根据这个 Term 判断：如果比我的大，
 	// 我就更新自己的 Term 并变成 Follower；如果比我的小，我直接拒绝。
-	Term        int
-	CandidateID int
+	Term         int
+	CandidateID  int
+	LastLogIndex int // 候选人最后一条日志的下标
+	LastLogTerm  int // 候选人最后一条日志的任期
 }
 
 // RequestVoteReply 请求投票的回复（接收方 -> 发送方）
@@ -64,6 +66,7 @@ type AppendEntriesArgs struct {
 	PrevLogIndex int
 	PrevLogTerm  int
 	Entries      []LogEntry
+	LeaderCommit int
 }
 
 // AppendEntriesReply 追加日志的回复（接收方 Follower -> 发送方 Leader）
@@ -71,8 +74,10 @@ type AppendEntriesReply struct {
 	// 接收方当前的任期号。
 	// Leader 收到回复后：如果发现 Follower 的 Term 比自己的大，
 	// 说明自己是个旧时代的残党，必须马上退位变成 Follower。
-	Term    int
-	Success bool //一致性检查是否通过
+	Term          int
+	Success       bool // 一致性检查是否通过
+	ConflictTerm  int  // 快速回退：冲突位置的任期（-1 表示 Follower 日志过短）
+	ConflictIndex int  // 快速回退：冲突任期的首条下标，或 Follower 日志长度
 }
 
 // ==========================================
@@ -93,7 +98,13 @@ type Node struct {
 	peers       []int         // 其他节点 ID，不含自己
 	stopCh      chan struct{} // 关闭时通知后台 goroutine 退出
 	stopOnce    sync.Once
-	Log         []LogEntry //下标0为占位条目, 真实日志从1开始
+	Log         []LogEntry    // 下标 0 为占位条目，真实日志从 1 开始
+	NextIndex   map[int]int   // 下一次要发给某个 peer 的起始下标
+	MatchIndex  map[int]int   // 已经确认和某个 peer 一致的最大下标
+	CommitIndex int           // 已知已提交的最大下标
+	LastApplied int           // 已经交给状态机执行到的下标
+	ApplyCh     chan ApplyMsg // 已提交的日志通过它交给状态机
+	applyNotify chan struct{} // 提交推进时唤醒 applier（容量 1，避免轮询）
 }
 
 // NodeState 是某一时刻节点状态的只读快照。
@@ -104,6 +115,8 @@ type NodeState struct {
 	CurrentTerm int
 	Role        NodeRole
 	VotedFor    int
+	CommitIndex int
+	LastApplied int
 }
 
 // String 返回便于阅读的状态描述。
@@ -133,12 +146,14 @@ func (n *Node) stateLocked() NodeState {
 		CurrentTerm: n.CurrentTerm,
 		Role:        n.Role,
 		VotedFor:    n.VotedFor,
+		CommitIndex: n.CommitIndex,
+		LastApplied: n.LastApplied,
 	}
 }
 
 // NewNode 创建一个处于 Follower 状态的节点；peers 不包含自己。
 func NewNode(id int, peers []int, net *Network) *Node {
-	return &Node{
+	n := &Node{
 		ID:          id,
 		CurrentTerm: 1,
 		Role:        Follower,
@@ -147,6 +162,23 @@ func NewNode(id int, peers []int, net *Network) *Node {
 		peers:       peers,
 		stopCh:      make(chan struct{}),
 		Log:         []LogEntry{{Term: 0}},
+		NextIndex:   make(map[int]int),
+		MatchIndex:  make(map[int]int),
+		ApplyCh:     make(chan ApplyMsg, 256),
+		applyNotify: make(chan struct{}, 1),
+	}
+	go n.applier()
+	return n
+}
+
+// notifyApply 非阻塞地唤醒 applier 协程。
+func (n *Node) notifyApply() {
+	if n.applyNotify == nil {
+		return
+	}
+	select {
+	case n.applyNotify <- struct{}{}:
+	default:
 	}
 }
 

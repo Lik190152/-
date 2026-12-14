@@ -31,12 +31,22 @@ func (n *Node) ResetTimer() {
 	n.resetTimeLocked()
 }
 
-// 调用方必须已持有 n.mu
+// resetTimeLocked 重置选举截止时间，调用方必须已持有 n.mu。
 func (n *Node) resetTimeLocked() {
 	n.VoteDDL = time.Now().Add(randomElectionTimeout())
 }
 
-// 节点处理 RequestVote RPC 的逻辑（接收方调用）
+// stepDownLocked 发现更大任期时更新任期并退回 Follower；调用方必须已持有 n.mu。
+func (n *Node) stepDownLocked(term int, resetTimer bool) {
+	n.CurrentTerm = term
+	n.Role = Follower
+	n.VotedFor = -1
+	if resetTimer {
+		n.resetTimeLocked()
+	}
+}
+
+// HandleRequestVote 处理来自 Candidate 的 RequestVote RPC。
 func (n *Node) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -49,17 +59,17 @@ func (n *Node) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 	}
 	// 如果对方任期更大，更新自己的任期并变成 Follower
 	if args.Term > n.CurrentTerm {
-		wasLeader := n.Role == Leader
-		n.CurrentTerm = args.Term
-		n.Role = Follower
-		n.VotedFor = -1
-		if wasLeader {
-			// Leader 退位时重置计时器，避免即使后续不投票（第 9 课日志检查）也立刻超时发起选举
-			n.resetTimeLocked()
-		}
+		// Leader 退位时重置计时器，避免即使后续不投票（第 9 课日志检查）也立刻超时发起选举
+		n.stepDownLocked(args.Term, n.Role == Leader)
 	}
+	// 选举限制：候选人的日志至少和我一样新，才可能拿到票
+	lastIndex := n.lastLogIndexLocked()
+	lastTerm := n.lastLogTermLocked()
+	logUpToDate := args.LastLogTerm > lastTerm ||
+		(args.LastLogTerm == lastTerm && args.LastLogIndex >= lastIndex)
+
 	// 一个任期只投一票：没投过，或者已经投给同一个人
-	if n.VotedFor == -1 || n.VotedFor == args.CandidateID {
+	if logUpToDate && (n.VotedFor == -1 || n.VotedFor == args.CandidateID) {
 		n.VotedFor = args.CandidateID
 		n.resetTimeLocked()
 		reply.VoteGranted = true
@@ -104,6 +114,22 @@ func (n *Node) ticker() {
 	}
 }
 
+// becomeLeaderLocked 把节点切换为 Leader，并初始化每个 peer 的复制进度。
+// 调用方必须已持有 n.mu。
+func (n *Node) becomeLeaderLocked() {
+	n.Role = Leader
+
+	last := n.lastLogIndexLocked()
+	n.NextIndex = make(map[int]int, len(n.peers))
+	n.MatchIndex = make(map[int]int, len(n.peers))
+
+	for _, peer := range n.peers {
+		n.NextIndex[peer] = last + 1 // 乐观：假设 follower 和自己一样长
+		n.MatchIndex[peer] = 0       // 悲观：还什么都没确认
+	}
+	n.MatchIndex[n.ID] = last // 自己的日志当然和自己一致
+}
+
 // startElection 向所有 peer 并行拉票，拿到多数票就当选。
 func (n *Node) startElection(term int) {
 	// 1. 先确认自己还是这轮的 Candidate
@@ -112,6 +138,8 @@ func (n *Node) startElection(term int) {
 		n.mu.Unlock()
 		return
 	}
+	lastIndex := n.lastLogIndexLocked()
+	lastTerm := n.lastLogTermLocked()
 	n.mu.Unlock()
 
 	// 2. 并发拉票，自己那一票先算上
@@ -120,7 +148,12 @@ func (n *Node) startElection(term int) {
 
 	for _, peer := range n.peers {
 		go func(peer int) {
-			args := &RequestVoteArgs{Term: term, CandidateID: n.ID}
+			args := &RequestVoteArgs{
+				Term:         term,
+				CandidateID:  n.ID,
+				LastLogIndex: lastIndex,
+				LastLogTerm:  lastTerm,
+			}
 			reply, err := n.net.SendRequestVote(n.ID, peer, args)
 			if err != nil {
 				return
@@ -129,10 +162,7 @@ func (n *Node) startElection(term int) {
 
 			// 1) 铁律：回复里任期更大，立刻退位
 			if reply.Term > n.CurrentTerm {
-				n.CurrentTerm = reply.Term
-				n.Role = Follower
-				n.VotedFor = -1
-				n.resetTimeLocked()
+				n.stepDownLocked(reply.Term, true)
 				n.mu.Unlock()
 				return
 			}
@@ -151,12 +181,12 @@ func (n *Node) startElection(term int) {
 			votes++
 			won := votes >= majority
 			if won {
-				n.Role = Leader
+				n.becomeLeaderLocked()
 			}
 			n.mu.Unlock()
 
 			if won {
-				//锁外启动心跳
+				// 锁外启动心跳
 				n.startHeartbeat(term)
 			}
 		}(peer)
@@ -184,7 +214,7 @@ func (n *Node) startHeartbeat(term int) {
 	n.mu.Unlock()
 
 	// 当选后立即发送一轮，抢在别人超时之前
-	n.SendAppendEntries(term)
+	n.sendAppendEntries(term)
 
 	t := time.NewTicker(heartbeatInterval)
 	defer t.Stop()
@@ -200,7 +230,7 @@ func (n *Node) startHeartbeat(term int) {
 			if !alive {
 				return
 			}
-			n.SendAppendEntries(term)
+			n.sendAppendEntries(term)
 		}
 	}
 }
