@@ -1,717 +1,841 @@
-# ezraft：跟着老师一步步理解并实现 Raft
+# ezraft：Raft 共识算法原理与 Go 实现速查手册
 
-> 这是一份**讲义**，不是代码答案。
-> 我会像上课一样，从"为什么需要它"讲起，一课一课往下走。每课都会给你**思考题**和**动手任务**，代码由你自己写。
-> 卡住的时候再展开"提示"，想对答案时再展开"参考答案"。**先想，再看。**
+> 一份**原理图解 + 完整 Go 实现**一一对应的 Raft 速查手册。
+> 所有代码片段均取自本仓库实际运行并通过全部 46 项测试的源码，可直接对照阅读、快速复习或二次扩展。
 
 ---
 
-## 怎么使用这份讲义
+## 目录
 
-每一课都按同样的节奏走：
+- [快速运行与文件地图](#快速运行与文件地图)
+- [1. Raft 核心心智模型](#1-raft-核心心智模型)
+- [2. 核心数据结构与模拟网络](#2-核心数据结构与模拟网络)
+- [3. 领导者选举与心跳](#3-领导者选举与心跳)
+- [4. 日志复制、冲突修复与快速回退](#4-日志复制冲突修复与快速回退)
+- [5. 提交推进与事件驱动应用](#5-提交推进与事件驱动应用)
+- [6. 安全性图解：为什么两条规则缺一不可](#6-安全性图解为什么两条规则缺一不可)
+- [7. Go 并发设计与防坑速查](#7-go-并发设计与防坑速查)
+- [8. 测试矩阵与常用命令](#8-测试矩阵与常用命令)
+- [附录：Raft Figure 2 中文规则速查卡](#附录raft-figure-2-中文规则速查卡)
 
-| 环节 | 你要做什么 |
-|---|---|
-| 📖 **讲解** | 读懂这一课要解决的问题和核心思路 |
-| 🤔 **思考题** | 合上讲义自己想 2 分钟，再展开答案 |
-| 🛠️ **动手任务** | 用 Go 实现这一课的功能 |
-| ✅ **验收标准** | 程序表现符合这些描述，才进入下一课 |
-| 💡 **提示** | 卡住超过 20 分钟再看 |
+---
 
-**课程地图：**
+## 快速运行与文件地图
 
-```mermaid
-flowchart TD
-    L0["第0课 为什么需要共识"] --> L1["第1课 Leader 与多数派"]
-    L1 --> L2["第2课 任期：逻辑上的时间"]
-    L2 --> L3["第3课 搭骨架：节点与模拟网络"]
-    L3 --> L4["第4课 选举上：心跳与超时"]
-    L4 --> L5["第5课 选举下：投票规则"]
-    L5 --> M["课间：并发编程三条纪律"]
-    M --> L6["第6课 复制上：日志与一致性检查"]
-    L6 --> L7["第7课 复制下：修复不一致"]
-    L7 --> L8["第8课 提交与应用"]
-    L8 --> L9["第9课 安全性：两条救命规则"]
-    L9 --> L10["第10课 综合测试"]
-    L10 --> G["毕业与进阶"]
+```bash
+# 运行 3 节点演示（选主 → 写入 3 条命令 → 全部节点按序应用）
+go run .
+
+# 运行全量 46 项单元测试、崩溃重启测试与故障场景测试
+go test -v -count=1 ./...
+
+# 高强度多轮压测（检验并发、崩溃重启与随机时序稳定性）
+go test -count=5 -run "TestScenario|Test.*Crash|Test.*Restart" ./...
 ```
 
-**开始前准备**：
-1. 先花 5 分钟看一遍 [Raft 动画演示](https://thesecretlivesofdata.com/raft/)，对整个过程有个直观印象，看不懂也没关系。
-2. 下载 [Raft 论文](https://raft.github.io/raft.pdf)，找到 **Figure 2**（第 4 页），打印出来。它是整个算法的"规则卡片"，我们会反复回来看它。本讲义末尾也附了一份[中文版规则卡片](#附录figure-2-中文规则卡片)。
+| 文件 | 职责 | 核心函数 / 类型 |
+|---|---|---|
+| `raft.go` | 角色、RPC 结构体（含 `LeaderID`）、节点状态与生命周期 | `NodeRole`、`RequestVote*`、`AppendEntries*`、`Node`、`NodeState`、`Snapshot`、`Status`、`NewNode`、`NewNodeWithPersister`、`Stop` |
+| `persist.go` | 持久态抽象（`CurrentTerm`/`VotedFor`/`Log` 落盘与重启恢复） | `Persister`、`MemoryPersister`、`FilePersister`、`persistLocked`、`readPersistLocked` |
+| `election.go` | 超时巡检、并发拉票、投票规则、单节点选主、心跳循环 | `ticker`、`tick`、`startElection`、`HandleRequestVote`、`becomeLeaderLocked`、`stepDownLocked`、`startHeartbeat` |
+| `replication.go` | 客户端写入、一致性检查、冲突截断、快速回退与立即重试 | `LogEntry`、`Start`、`HandleAppendEntries`、`sendAppendEntries`、`sendAppendEntriesToPeer` |
+| `commit.go` | 多数派提交推进与事件驱动状态机应用 | `ApplyMsg`、`advanceCommitLocked`、`applier`、`applyCommitted` |
+| `network.go` | 进程内模拟网络（断网、分区、丢包、随机延迟） | `Network`、`SetNodeOnline`、`SetGroup`、`SetFaults`、`SendRequestVote`、`SendAppendEntries` |
+| `main.go` | 3 节点端到端运行入口 | `main` |
+| `*_test.go` | 单元测试、崩溃重启测试与第 10 课故障剧本（共 46 个测试） | `raft_test.go`、`election_test.go`、`replication_test.go`、`commit_test.go`、`persist_test.go`、`scenario_test.go` |
+| `docs/` | 论文原文 PDF、复习错题本与配图 | `In Search of an Understandable Consensus Algorithm.pdf`、`review_notes.md`、`images/raft-figure8.png` |
 
 ---
 
-## 第 0 课　为什么需要共识
+## 1. Raft 核心心智模型
 
-### 📖 讲解
+### 1.1 复制状态机（Replicated State Machine）
 
-想象你写了一个最简单的 KV 存储：一个 map，支持 `set x=1` 和 `get x`。它跑在一台机器上，一切都很好。
-
-直到某天这台机器硬盘坏了。数据全没了，服务也停了。
-
-**很自然的想法：多放几台机器，每台存一份。** 问题马上就来了：
-
-- 客户端写 `set x=1`，要写到哪几台？全部写成功才算成功吗？那一台坏了整个系统就写不进去了。
-- 如果两个客户端同时写，一个写 `x=1` 到 A，一个写 `x=2` 到 B，最后 x 到底是几？
-- 网络断了，A 和 B 互相看不到，它们都以为对方挂了，各自继续接受写入——**脑裂**。
-
-这里有一个非常重要的思想，叫**复制状态机（Replicated State Machine）**：
-
-> **如果每台机器都从同样的初始状态出发，按同样的顺序执行同样的命令，那么它们最终的状态一定相同。**
-
-所以问题被转化成了：**怎么让多台机器对"命令的顺序"达成一致？** 这个"命令序列"就是**日志（Log）**。让多台机器对日志达成一致，就叫**共识（Consensus）**。Raft 就是一种共识算法。
+> **只要多台机器从相同的初始状态出发，按完全相同的顺序执行相同的命令，最终状态必然完全一致。**
 
 ```mermaid
 flowchart LR
-    C["客户端命令"] --> CM["共识模块 Raft"]
-    CM --> LOG["日志: set x=1, set y=2, ..."]
-    LOG --> SM["状态机 KV map"]
+    C["客户端命令 Start(cmd)"] --> R["Raft 共识层"]
+    R --> L["各节点一致的日志 Log"]
+    L --> A["ApplyCh 按序输出"]
+    A --> SM["业务状态机 (如 KV map)"]
 ```
 
-注意分工：**Raft 只负责让日志一致，不关心日志里的命令是什么意思**。执行命令是状态机（你的业务代码）的事。
+**边界划分**：Raft 只保证所有节点按相同顺序拿到同一份日志，不解释命令内容；执行命令是上层状态机的事。
 
-### 🤔 思考题
+### 1.2 多数派（Quorum）与“必重叠”定理
 
-**Q0-1**：为什么说"顺序"比"内容"更关键？如果三台机器都收到了 `set x=1` 和 `set x=2` 这两条命令，会出什么问题？
+集群共 N 台节点，多数派为 `N/2 + 1`（整除，即超过半数）：
 
-<details>
-<summary>参考答案</summary>
+| 集群规模 N | 多数派 | 最多容忍宕机 | 说明 |
+|:---:|:---:|:---:|---|
+| 3 | 2 | 1 | 最小容错集群 |
+| 5 | 3 | 2 | 生产最常见配置 |
+| 4 | 3 | 1 | 容错与 3 台相同但开销更大，不推荐偶数台 |
 
-如果 A 按 `x=1, x=2` 的顺序执行，B 按 `x=2, x=1` 的顺序执行，A 上 x=2，B 上 x=1，数据就不一致了。命令内容一样、顺序不同，结果就不同。所以共识的本质是**对顺序达成一致**。
-</details>
+> **核心推论：任意两个多数派至少有 1 台重叠节点。**
+> 无论是“同一任期最多一个 Leader”还是“新 Leader 必然包含所有已提交日志”，底层全靠这条鸽巢原理保证。
 
-**Q0-2**：为什么不能简单地"每台机器按收到命令的时间排序"？
+### 1.3 任期（Term）与全算法铁律
 
-<details>
-<summary>参考答案</summary>
+分布式系统没有可靠的全局物理时钟，Raft 用单调递增的整数 **任期（Term）** 作为逻辑时钟（可类比“朝代编号”）：
+- 每次发起选举，任期 +1；每个任期**最多选出 1 个 Leader**（也可能平票无 Leader）。
+- **每条 RPC 请求和回复都携带 `Term`**，所有节点在收到任何 RPC 请求或回复时，第一件事都是执行**任期铁律**：
+  1. **对方任期 > 我**：立刻更新 `CurrentTerm`、退回 `Follower`、清空 `VotedFor = -1`。
+  2. **对方任期 < 我**：视为过时消息，直接拒绝并在回复中带上自己的 `CurrentTerm`（通知对方退位）。
 
-分布式系统里**没有可靠的全局时钟**。每台机器的时钟有误差，网络延迟也不固定，先发出的消息可能后到。用物理时间排序，不同机器会排出不同的顺序。Raft 后面会用"任期 + 日志下标"代替物理时间。
-</details>
-
-### ✅ 本课验收
-
-你能用自己的话，向一个不懂的朋友解释清楚：
-- 什么是复制状态机？
-- Raft 负责什么，不负责什么？
-
----
-
-## 第 1 课　Leader 与多数派
-
-### 📖 讲解
-
-让一群平等的机器对顺序达成一致很难（Paxos 就是这样做的，以难懂著称）。Raft 的设计哲学是**可理解性优先**，它用了一个很朴素的办法：
-
-> **选一个老大（Leader），所有写入都交给它。它说什么顺序，就是什么顺序。**
-
-这样"达成一致"就简化成了"听 Leader 的"。但新问题来了：
-1. Leader 挂了怎么办？→ 要能**重新选**一个（第 4、5 课）
-2. Leader 怎么把日志同步给其他人？→ **日志复制**（第 6、7 课）
-3. 同步到几台算成功？→ 就是本课要讲的**多数派**
-
-**多数派（Quorum）**：集群有 N 台机器，超过 N/2 台同意就算数。
-
-| 集群大小 | 多数派 | 最多能坏几台 |
-|:---:|:---:|:---:|
-| 3 | 2 | 1 |
-| 5 | 3 | 2 |
-| 7 | 4 | 3 |
-
-为什么偏偏是"多数"？因为它有一个神奇的性质：
-
-> **任意两个多数派，一定至少有一台机器是重叠的。**
-
-5 台机器里，你选 3 台，我选 3 台，3+3=6 > 5，必然有人被两边都选中。这个重叠的机器就像一个"见证人"，它会把之前发生过的事告诉后来者。**整个 Raft 的安全性都建立在这一点上。**
-
-### 🤔 思考题
-
-**Q1-1**：为什么推荐用 3、5 这样的奇数台机器，而不是 4 台？
-
-<details>
-<summary>参考答案</summary>
-
-4 台的多数派是 3，最多能坏 1 台，和 3 台集群容错能力一样，却多花一台机器的钱，而且每次写入要等更多机器确认。偶数台不划算。
-</details>
-
-**Q1-2**：5 台机器被网络分成了 2 台和 3 台两组，两边能同时选出 Leader 并接受写入吗？
-
-<details>
-<summary>参考答案</summary>
-
-不能同时**成功写入**。只有 3 台那一边能凑够多数派。2 台那边即使有个旧 Leader 还以为自己是老大，它也凑不够 3 票，写入永远无法"成功"（无法提交）。这就是多数派防止脑裂的方式。
-</details>
-
-**Q1-3**：如果规定"Leader 必须同步到**所有**机器才算成功"，会有什么问题？
-
-<details>
-<summary>参考答案</summary>
-
-任何一台机器挂掉或变慢，整个系统就写不进去了，可用性极差。多数派是在"一致性"和"可用性"之间的平衡点。
-</details>
-
----
-
-## 第 2 课　任期：逻辑上的时间
-
-### 📖 讲解
-
-既然 Leader 会换人，就需要一个办法区分"这是第几届 Leader"。Raft 用**任期（Term）**：一个只增不减的整数。
-
-把它想成**朝代编号**：
-- 每次有人发起选举，任期 +1，开启新朝代
-- 每个朝代**最多一个** Leader（也可能选举失败，这个朝代没有 Leader）
-- 每台机器都记着自己所知道的最新任期 `currentTerm`
+### 1.4 三种角色转换图
 
 ```mermaid
-flowchart LR
-    T1["任期1: A当皇帝"] --> T2["任期2: 选举失败"] --> T3["任期3: C当皇帝"] --> T4["任期4: C继续"]
+stateDiagram-v2
+    [*] --> Follower : 节点启动
+    Follower --> Candidate : 选举超时 (Term+1, 投给自己)
+    Candidate --> Candidate : 选举超时未分胜负 (开启新一轮)
+    Candidate --> Leader : 获得超过半数选票 (立刻发心跳)
+    Candidate --> Follower : 收到合法 Leader 心跳或更大任期
+    Leader --> Follower : 发现更大任期 (退位并重置计时器)
 ```
 
-任期解决了"过时信息"的问题。整个 Raft 里，每条消息都会带上发送者的任期。然后所有人都遵守**一条铁律**：
-
-> **🔴 铁律：收到的消息里任期比我大 → 我立刻更新到这个任期，并且变成 Follower。**
-> **收到的消息里任期比我小 → 这是过时的消息，直接拒绝（并在回复里告诉对方最新任期）。**
-
-请把这条铁律记牢。后面你写的**每一个**处理消息的函数，第一件事都是做这个检查。
-
-### 🤔 思考题
-
-**Q2-1**：旧 Leader A（任期 3）断网了，大家选出了新 Leader C（任期 4）。A 的网络恢复后继续给别人发消息，会发生什么？
-
-<details>
-<summary>参考答案</summary>
-
-别人收到 A 的消息，发现任期 3 < 自己的 4，拒绝，并在回复里带上任期 4。A 看到回复里的任期 4 > 自己的 3，根据铁律立刻变成 Follower，并更新任期为 4。旧 Leader 就这样自动"退位"了，不需要任何人专门通知它。
-</details>
-
-**Q2-2**：任期和物理时间有什么不同？为什么用它更可靠？
-
-<details>
-<summary>参考答案</summary>
-
-任期不依赖任何机器的时钟，只依赖"谁的数字大"这种简单比较。不管网络多慢、时钟多不准，大的任期一定代表更新的朝代。这就是分布式系统里"逻辑时钟"的思想。
-</details>
-
 ---
 
-## 第 3 课　搭骨架：节点与模拟网络
+## 2. 核心数据结构与模拟网络
 
-从这一课开始动手。
+### 2.1 `Node` 结构体全景（`raft.go`）
 
-### 📖 讲解
+`Node` 所有可变状态均由同一把互斥锁 `mu` 保护。字段按职责分为 5 组：
 
-**第一个重要决定：不要一上来就用真实网络。**
+```go
+type Node struct {
+	// 1) 身份与网络
+	ID    int
+	net   *Network // 用来发送 RPC
+	peers []int    // 其他节点 ID，不含自己
 
-我们把所有节点放在**同一个进程**里，用一个"模拟网络"对象来转发消息。好处：
-- 一个终端就能看所有节点的日志
-- 想让某个节点"断网"，改个布尔值就行
-- 能人为加延迟、丢包，制造各种故障
+	// 2) 选举状态（对应论文 Persistent + Volatile 状态）
+	CurrentTerm int
+	Role        NodeRole  // Follower / Candidate / Leader
+	VotedFor    int       // 当前任期投给了谁，-1 表示尚未投票
+	VoteDDL     time.Time // 下一次选举超时的截止时刻
 
-**第二个重要决定：节点之间只有两种"RPC"（远程调用）。**
+	// 3) 日志与复制进度（下标 0 为哨兵，真实日志从 1 开始）
+	Log        []LogEntry  // 日志条目数组
+	NextIndex  map[int]int // Leader 专用：下一次发给 peer 的起始下标
+	MatchIndex map[int]int // Leader 专用：已确认与 peer 一致的最大下标
 
-| RPC | 谁发 | 作用 |
-|---|---|---|
-| `RequestVote` | 候选人 | 拉票："请投我一票" |
-| `AppendEntries` | Leader | 复制日志；不带日志时就是**心跳**："我还活着" |
+	// 4) 提交与应用水位线（永远满足 LastApplied <= CommitIndex）
+	CommitIndex int           // 已知已提交的最大下标
+	LastApplied int           // 已投递到 ApplyCh 的最大下标
+	ApplyCh     chan ApplyMsg // 向上层状态机输出已提交日志
+	applyNotify chan struct{} // 容量为 1 的信号通道，用于唤醒 applier
 
-在模拟网络里，"发 RPC"其实就是：网络对象检查双方是否连通 → 连通就直接调用对方节点的处理函数 → 返回是否成功送达。
-
-### 🛠️ 动手任务 3
-
-1. 新建项目 `ezraft`，用 `go mod init` 初始化。
-2. 定义**节点角色**：Follower、Candidate、Leader 三种。
-3. 定义**节点结构体**。先不要看提示，自己想：根据前几课，一个节点至少要记住哪些信息？
-4. 定义**模拟网络**，要求：
-   - 持有所有节点的引用
-   - 每个节点有一个"是否在线"的开关，可以随时切换
-   - 提供两个方法分别用于发送两种 RPC。发送时检查发送方和接收方是否都在线；不在线就返回"失败"，在线就调用接收方的处理函数并返回"成功"
-   - （可选）每次发送随机睡 1~10 毫秒，模拟网络延迟
-5. 定义两种 RPC 的**请求和回复结构体**。字段先只放一个 `Term`，后面的课再往里加。
-6. 写一个调试打印函数，每行输出都带上**节点编号、任期、角色**。
-
-### ✅ 验收标准
-
-- 能创建 3 个节点并加入网络
-- 节点 0 能"发 RPC"给节点 1，节点 1 的处理函数打印出收到的消息
-- 断开节点 1 后，再发就返回失败，节点 1 收不到
-
-<details>
-<summary>💡 提示：节点结构体需要哪些字段？</summary>
-
-按用途分组想：
-
-**身份**：自己的编号、指向网络的引用（用来发消息）
-
-**选举相关**（第 2 课）：当前角色、当前任期 `currentTerm`、本任期把票投给了谁 `votedFor`（还没投用 -1 表示）
-
-**日志相关**（第 6 课以后才用，现在可以先留空）：日志数组 `log`、已提交位置 `commitIndex`、已应用位置 `lastApplied`
-
-**Leader 专用**（第 7 课）：`nextIndex` 和 `matchIndex` 两个数组
-
-**并发控制**：一把互斥锁。几乎所有字段都会被多个 goroutine 同时读写
-
-**计时**：选举截止时间（第 4 课）
-</details>
-
-<details>
-<summary>💡 提示：RPC 的"回复"怎么传回来？</summary>
-
-模仿 Go 标准库 `net/rpc` 的风格：调用方传入请求指针和回复指针，接收方往回复指针里填结果；函数本身返回一个布尔值表示"送达成功与否"。
-
-如果返回失败，回复指针里的内容**没有意义**，调用方要直接忽略。这一点请务必记住。
-</details>
-
----
-
-## 第 4 课　选举（上）：心跳与超时
-
-### 📖 讲解
-
-Follower 怎么知道 Leader 挂了？Raft 的办法很朴素：
-
-> **Leader 定期发心跳。Follower 如果在一段时间内没收到心跳，就认为 Leader 挂了，自己站出来竞选。**
-
-这段时间叫**选举超时（Election Timeout）**。
-
-```mermaid
-sequenceDiagram
-    participant L as Leader
-    participant F as Follower
-    L->>F: 心跳
-    Note over F: 重置计时器
-    L->>F: 心跳
-    Note over F: 重置计时器
-    Note over L: Leader 挂了
-    Note over F: 等啊等... 超时了！
-    F->>F: 变成 Candidate，发起选举
+	// 5) 并发与生命周期
+	mu       sync.Mutex    // 保护上述所有可变状态
+	stopCh   chan struct{} // close 时广播所有后台协程退出
+	stopOnce sync.Once     // 保证 Stop() 幂等，不会重复 close panic
+}
 ```
 
-这里有两个关于时间的关键设计，**请认真想清楚为什么**：
-
-**设计一：选举超时要远大于心跳间隔。**
-建议心跳 100ms，选举超时 300~600ms。
-
-**设计二：选举超时必须是随机的。** 每次重置计时器时，都在 300~600ms 之间随机选一个值。
-
-### 🤔 思考题
-
-**Q4-1**：如果心跳间隔是 100ms，选举超时也是 100ms，会怎样？
-
-<details>
-<summary>参考答案</summary>
-
-网络稍微有点延迟，心跳晚到几毫秒，Follower 就以为 Leader 挂了，发起选举。Leader 明明好好的却被频繁推翻，系统一直在选举，没法正常工作。选举超时要留出足够余量，容忍几次心跳丢失。
-</details>
-
-**Q4-2**：如果所有节点的选举超时都固定是 300ms，会怎样？
-
-<details>
-<summary>参考答案</summary>
-
-Leader 挂了之后，所有 Follower 几乎同时超时、同时变成候选人、同时给自己投票。每人一票，谁也拿不到多数，选举失败。然后又同时超时、同时再选……无限循环，这叫**活锁**。
-
-随机化之后，总有一个节点先超时，它抢先拉到票，在别人超时之前就当选了。简单而有效。
-</details>
-
-**Q4-3**：Leader 自己需要选举计时器吗？
-
-<details>
-<summary>参考答案</summary>
-
-不需要。Leader 不会对自己发起选举。但要注意：Leader **下台**变回 Follower 的那一刻，要重新开始计时，否则它的计时器可能早就过期了，一下台就立刻发起选举，扰乱集群。
-</details>
-
-### 🛠️ 动手任务 4
-
-1. 给节点加一个"选举截止时间"字段，以及一个"重置计时器"的方法（截止时间 = 现在 + 随机 300~600ms）。
-2. 写一个后台 goroutine（叫它 `ticker`），每隔 10ms 醒来一次，检查：**我不是 Leader 并且已经超过截止时间了吗？** 如果是，就发起选举。
-3. "发起选举"这一步现在先只做 4 件事：
-   - 角色变成 Candidate
-   - 任期 +1
-   - 给自己投票（`votedFor` 设为自己）
-   - 重置计时器（万一这轮选不出来，过一会儿要再选）
-4. 暂时不发拉票请求，只打印一行"节点 X 在任期 Y 发起选举"。
-
-### ✅ 验收标准
-
-启动 3 个节点，观察输出：
-- 每个节点都会时不时地发起选举，任期不断增长
-- 三个节点发起选举的时刻**错开**，不是同时的（说明随机化生效了）
-
-> 现在还没有人能当选，这是正常的。下一课解决。
-
-<details>
-<summary>💡 提示：为什么用"截止时间"而不是 time.Timer？</summary>
-
-用 `time.Timer` 也可以，但"停止和重置 Timer"在 Go 里有一些容易出错的细节。记录一个截止时间，再用一个循环定期检查，逻辑最简单、最不容易出 bug。工业实现（比如 hashicorp/raft）用的是更精巧的 channel 方案，入门阶段没必要。
-</details>
-
----
-
-## 第 5 课　选举（下）：投票规则
-
-### 📖 讲解
-
-候选人发起选举后，要向其他所有节点发送 `RequestVote`。拿到**多数票**（包括自己那一票）就当选 Leader。
-
-**投票者怎么决定投不投？** 现阶段只需两条规则（第 9 课会再加一条非常重要的）：
-
-1. **先执行铁律**：候选人的任期比我大，我先更新任期、变成 Follower；候选人的任期比我小，直接拒绝。
-2. **一个任期只投一票，先到先得**：如果我这个任期还没投过票（或者已经投给了这个候选人），就投给他，记下 `votedFor`。
-
-投出票以后，投票者也要**重置自己的选举计时器**，不要刚投完票自己又跑去竞选。
-
-**当选之后**，新 Leader 要**立刻**给所有人发一轮心跳，宣告"我是老大"。之后每 100ms 发一次。其他节点收到合法 Leader 的心跳，就重置计时器，安心当 Follower。
-
-**候选人在拉票期间收到别人的心跳怎么办？** 如果对方任期不小于自己，说明别人已经当选了，候选人乖乖变回 Follower。
-
-### 🤔 思考题
-
-**Q5-1**：为什么"一个任期只能投一票"能保证每个任期最多只有一个 Leader？
-
-<details>
-<summary>参考答案</summary>
-
-当选需要多数票。假设同一任期有两个人都当选了，那他们各自拿到了一个多数派的票。根据第 1 课，两个多数派必然有重叠的节点，这个节点在同一任期投了两票——与规则矛盾。所以不可能。
-
-这是你第一次用"多数派必重叠"来证明一个性质。后面还会用到。
-</details>
-
-**Q5-2**：候选人发出拉票请求后，过了一会儿才收到回复。这时候它可能已经不是候选人了，或者任期已经变了。为什么会这样？应该怎么处理这种回复？
-
-<details>
-<summary>参考答案</summary>
-
-等回复的这段时间里，可能发生了很多事：别人当选了，它收到心跳变回了 Follower；或者它这一轮没选上，超时后又开了新一轮选举，任期又加了 1。
-
-这时收到的是**过期回复**，必须丢弃。做法：发请求前记下当时的任期；收到回复后检查"我现在还是候选人吗？任期还是发请求时那个吗？"不是就直接忽略。
-
-这个检查是 Raft 实现里**最容易忘、bug 最多**的地方之一。
-</details>
-
-**Q5-3**：票数怎么统计？多个 goroutine 同时收到回复，同时给票数加 1 安全吗？
-
-<details>
-<summary>参考答案</summary>
-
-不安全，需要加锁。在持有节点锁的情况下更新票数，并在同一把锁下判断是否过半、是否当选。
-</details>
-
-### 🛠️ 动手任务 5
-
-1. 给 `RequestVote` 的请求加上**候选人编号**，回复加上**是否投票**。
-2. 实现投票者的处理函数（按上面两条规则）。
-3. 完善"发起选举"：给每个其他节点**各开一个 goroutine** 发拉票请求，收到回复后：
-   - 先执行铁律（回复里任期更大就下台）
-   - 再检查回复是否过期（Q5-2）
-   - 拿到票就计数，过半就当选
-4. 实现"当选"：角色变 Leader，启动一个**心跳 goroutine**，每 100ms 给所有人发一次空的 `AppendEntries`。这个 goroutine 发现自己不再是 Leader（或任期变了）就退出。
-5. 实现 `AppendEntries` 的处理函数（现阶段只管心跳）：执行铁律；任期合法就变成 Follower 并重置计时器。
-6. 写一个"查询状态"的方法，返回当前任期和是否是 Leader。
-
-### ✅ 验收标准
-
-这是第一个里程碑，请认真测试：
-
-- [x] 启动 3 个节点，1 秒内选出**唯一**的 Leader，之后任期**稳定不再增长**
-- [x] 断开 Leader，1 秒内剩下两台选出新 Leader，任期 +1
-- [x] 把旧 Leader 连回来，它变回 Follower，集群仍然只有一个 Leader
-- [x] 断开 3 台中的 2 台，剩下那台**选不出** Leader（它会不停地发起选举，这是对的）
-- [x] 反复运行 20 次，每次结果都符合以上描述
-
-<details>
-<summary>💡 提示：选出了 Leader，但任期一直在涨</summary>
-
-检查这几点：
-1. 心跳间隔是否明显小于选举超时
-2. Follower 收到合法心跳时有没有**重置计时器**
-3. 新 Leader 当选后有没有**立刻**发第一轮心跳，而不是先等 100ms
-4. 投票后有没有重置计时器
-</details>
-
-<details>
-<summary>💡 提示：程序卡住不动了</summary>
-
-大概率是**死锁**。你是不是在持有锁的时候发了 RPC？请先读下面的"课间"。
-</details>
-
----
-
-## 课间　并发编程的三条纪律
-
-到这里你应该已经被并发问题折磨过了。Raft 本身不难，难的是**在并发环境下正确地实现它**。请把下面三条贴在显示器上：
-
-### 纪律一：绝不持锁发 RPC
-
-**场景**：节点 A 持有自己的锁，给 B 发 RPC；B 处理时要拿 B 的锁。同时 B 持有自己的锁给 A 发 RPC，A 处理时要拿 A 的锁。两边互相等，**死锁**。
-
-**做法**：持锁 → 把要发的参数**准备好** → 解锁 → 发 RPC → 收到回复后**重新加锁** → 处理回复。
-
-### 纪律二：重新拿到锁之后，先确认"世界没变"
-
-解锁发 RPC 的这段时间里，别的 goroutine 可能已经改变了节点的状态。重新加锁后，第一件事就是检查：**我的角色和任期，还是发请求时的那个吗？** 不是就丢弃这个回复。（这就是 Q5-2。）
-
-### 纪律三：跨 goroutine 传递的切片要拷贝
-
-把日志切片放进 RPC 参数时，如果直接传切片，它和原日志**共享底层数组**。之后原日志被修改，RPC 参数里的内容也跟着变了。要**拷贝一份新切片**再传。
-
-> 📌 如果你的 Go 环境开启了 cgo，用 `go run -race .` 跑一下。数据竞争检测器会帮你找出大部分并发错误。**每完成一课都跑一次。**
-
----
-
-## 第 6 课　日志复制（上）：日志与一致性检查
-
-选举搞定了，现在让 Leader 真正干活：复制日志。
-
-### 📖 讲解
-
-**日志长什么样？** 一个数组，每一项包含两样东西：**写入时的任期**和**命令内容**。每一项还有一个**下标**（从 1 开始）。
-
-```
-下标:   1        2        3        4
-任期:   1        1        2        3
-命令:  x=1      y=2      x=5      z=7
+#### 只读快照模式：从根上杜绝“持锁打印自死锁”
+
+如果在 `Node` 上直接实现 `String()` 并在其中加锁，一旦有人在持有 `n.mu` 时写 `fmt.Println(n)`，就会发生同协程二次加锁导致自死锁。本项目的解法是引入**无锁的值类型快照 `NodeState`**：
+
+```go
+type NodeState struct {
+	ID          int
+	CurrentTerm int
+	Role        NodeRole
+	VotedFor    int
+	CommitIndex int
+	LastApplied int
+}
+
+// Snapshot 在锁内取出当前状态，返回后不再持有锁，可安全跨协程传递和打印。
+func (n *Node) Snapshot() NodeState {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.stateLocked()
+}
 ```
 
-> 💡 一个实用技巧：在数组下标 0 放一个"占位"条目（任期为 0）。这样真实日志从 1 开始，和论文一致，还能省掉很多边界判断。
+### 2.2 两种 RPC 结构体（`raft.go`）
 
-**客户端怎么写入？** 调用 Leader 的 `Start(命令)` 方法。Leader 把命令追加到**自己的**日志末尾，立即返回（不等复制完成）。如果调用的节点不是 Leader，就返回"我不是 Leader"。
+Raft 整个共识协议只需要两种 RPC（心跳就是 `Entries` 为空的 `AppendEntries`）：
 
-**Leader 怎么复制？** 心跳本来就是 `AppendEntries`，顺便把新日志带上就行。
+```go
+// 1. 拉票 RPC（Candidate -> 所有节点）
+type RequestVoteArgs struct {
+	Term         int // 候选人当前任期
+	CandidateID  int // 候选人编号
+	LastLogIndex int // 候选人最后一条日志的下标（安全规则一：选举限制）
+	LastLogTerm  int // 候选人最后一条日志的任期（安全规则一：选举限制）
+}
 
-**关键问题：Follower 怎么知道这些新日志能不能直接接在自己的日志后面？**
+type RequestVoteReply struct {
+	Term        int  // 接收方当前任期（用于让过期候选人退位）
+	VoteGranted bool // 是否同意投票
+}
 
-假设 Leader 要发下标 5、6 的日志给 Follower。万一 Follower 的下标 4 和 Leader 的下标 4 不一样呢？直接接上去，日志就乱了。
+// 2. 心跳 / 日志复制 RPC（Leader -> Follower）
+type AppendEntriesArgs struct {
+	Term         int        // Leader 当前任期
+	PrevLogIndex int        // 新日志紧挨着的前一条日志下标（一致性检查）
+	PrevLogTerm  int        // PrevLogIndex 处日志的任期（一致性检查）
+	Entries      []LogEntry // 要追加的日志条目；为空时表示纯心跳
+	LeaderCommit int        // Leader 当前已知的 CommitIndex（累积提交）
+}
 
-Raft 的办法叫**一致性检查**：Leader 发新日志时，附带上**新日志前一条**的信息：
+type AppendEntriesReply struct {
+	Term          int  // 接收方当前任期（用于让过期 Leader 退位）
+	Success       bool // 一致性检查是否通过
+	ConflictTerm  int  // 快速回退：冲突位置的任期（-1 表示 Follower 日志过短）
+	ConflictIndex int  // 快速回退：冲突任期的首条下标，或 Follower 当前日志长度
+}
+```
 
-- `PrevLogIndex`：前一条的下标（上例中是 4）
-- `PrevLogTerm`：前一条的任期
+### 2.3 模拟网络（`network.go`）
 
-Follower 检查：**我的下标 4 处，任期是不是也等于 `PrevLogTerm`？**
-- 是 → 接受新日志，回复成功
-- 否（或者我根本没有下标 4）→ 拒绝，回复失败
+**关键设计原则**：断网、分区、丢包、延迟全部是**网络层的事实**，节点对象自身不知道自己是否断网。
 
-### 🤔 思考题
+```go
+type Network struct {
+	mu       sync.RWMutex
+	nodes    map[int]*Node
+	offline  map[int]bool  // 节点宕机/拔网线开关
+	group    map[int]int   // 网络分区编号：仅同组节点互通（默认全在 0 组）
+	dropRate float64       // 丢包率 [0, 1]
+	minDelay time.Duration // 最小模拟延迟（默认 1ms）
+	maxDelay time.Duration // 最大模拟延迟（默认 10ms）
+}
+```
 
-**Q6-1**：Follower 只检查了"前一条"日志的任期，凭什么就能确定前面**所有**日志都和 Leader 一致？
+投递时**绝不持网络锁去调用接收方的处理函数**，防止死锁；同时在随机延迟前后做两次可达性检查，模拟“发包途中拔网线”：
 
-<details>
-<summary>参考答案</summary>
+```go
+func (net *Network) deliver(from, to int) error {
+	if err := net.checkReachable(from, to); err != nil {
+		return err
+	}
 
-这是 Raft 最精妙的地方，叫**日志匹配特性**。它包含两点：
+	net.mu.RLock()
+	minDelay, maxDelay, dropRate := net.minDelay, net.maxDelay, net.dropRate
+	net.mu.RUnlock()
 
-1. **同一个任期里，Leader 在某个下标只会写一条日志，不会改。** 所以只要两个节点在同一下标上任期相同，这条日志的内容一定相同（都来自那个任期的 Leader）。
-2. **用归纳法看**：最初所有人的日志都是空的，一致。每次追加都要通过一致性检查，也就是"前一条一致才能追加"。所以"前面全部一致"这个状态会一直保持下去，像多米诺骨牌一样。
+	delay := minDelay
+	if maxDelay > minDelay {
+		delay += time.Duration(rand.Int63n(int64(maxDelay - minDelay)))
+	}
+	time.Sleep(delay)
 
-结论：**两个日志在某个下标上任期相同，那么从开头到这个下标的所有日志都完全相同。** 一次检查就够了，不需要逐条比对。
-</details>
+	if dropRate > 0 && rand.Float64() < dropRate {
+		return fmt.Errorf("packet dropped: %d -> %d", from, to)
+	}
+	return net.checkReachable(from, to)
+}
 
-**Q6-2**：心跳（不带日志的 `AppendEntries`）也需要做一致性检查吗？
-
-<details>
-<summary>参考答案</summary>
-
-需要，而且处理逻辑完全一样。心跳就是"新日志列表为空"的 `AppendEntries`。统一处理能让代码更简单，也让 Leader 能借心跳的回复发现 Follower 的日志是否落后。
-</details>
-
-### 🛠️ 动手任务 6
-
-1. 给节点加日志数组，下标 0 放占位条目。
-2. 实现 `Start(命令)`：只有 Leader 接受，追加到自己日志末尾，返回这条日志的下标、当前任期、是否是 Leader。
-3. 给 `AppendEntries` 请求加上：`PrevLogIndex`、`PrevLogTerm`、日志列表 `Entries`。
-4. 修改 Follower 的处理函数：在铁律检查之后，加上一致性检查。通过的话，先用最简单的方式处理日志：**把 `PrevLogIndex` 之后的内容全删掉，再把新日志接上**（下一课会告诉你这样做有问题，先体验一下）。
-5. Leader 暂时**每次都把全部日志发过去**（`PrevLogIndex` 固定为 0）。
-
-### ✅ 验收标准
-
-- 往 Leader 提交 3 条命令，等 1 秒，打印每个节点的日志，三个节点完全一样
-
-> 每次发送全部日志显然太浪费。下一课优化。
+func (net *Network) SendRequestVote(from, to int, args *RequestVoteArgs) (*RequestVoteReply, error) {
+	if err := net.deliver(from, to); err != nil {
+		return nil, err
+	}
+	net.mu.RLock()
+	receiver := net.nodes[to]
+	net.mu.RUnlock()
+	return receiver.HandleRequestVote(args), nil // 释放网络锁后，再进入接收方节点锁
+}
+```
 
 ---
 
-## 第 7 课　日志复制（下）：修复不一致
+## 3. 领导者选举与心跳
 
-### 📖 讲解
+### 3.1 时间参数设计的两条原则（`election.go`）
 
-**为什么日志会不一致？** 想象这个场景：
-
-1. A 是 Leader（任期 2），往自己的日志里写了几条，还没来得及复制给别人就挂了。
-2. B 当选新 Leader（任期 3），写了别的内容。
-
-现在 A 和 B 在同一个下标上有不同的日志。A 恢复后，它的日志里有一些"脏数据"。
-
-```
-下标:      1      2      3
-Leader B: [1:x] [1:y] [3:w]
-节点 A:   [1:x] [1:y] [2:z] [2:k]     ← 下标3、4 是 A 当年没复制出去的脏数据
+```go
+const (
+	electionTimeoutMin = 300 * time.Millisecond // 选举超时下限
+	electionTimeoutMax = 600 * time.Millisecond // 选举超时上限
+	tickInterval       = 10 * time.Millisecond  // 巡检周期，远小于选举超时
+	heartbeatInterval  = 100 * time.Millisecond // 心跳间隔，远小于选举超时
+)
 ```
 
-**Raft 的处理原则很霸道：一切以 Leader 为准。** Follower 上和 Leader 冲突的日志，直接删掉，用 Leader 的覆盖。
+1. **心跳间隔远小于选举超时**（100ms vs 300~600ms）：容忍偶发网络抖动或单次丢包，避免健康 Leader 被误判宕机。
+2. **选举超时必须随机化**（每次重置都在 `[300ms, 600ms)` 随机取值）：防止多节点同时超时瓜分选票陷入无限重选的**活锁**。
 
-**问题是 Leader 怎么知道从哪里开始发？** 为此 Leader 给每个 Follower 维护两个数字：
+### 3.2 为什么用 `VoteDDL` 截止时间 + `NewTicker` 而不是 `time.Timer`？
 
-| 字段 | 含义 | 初始值（刚当选时） |
-|---|---|---|
-| `nextIndex[i]` | 下一次要从哪个下标开始发给节点 i | 自己日志长度（乐观地假设大家和我一样） |
-| `matchIndex[i]` | 已经**确认**和节点 i 一致的最大下标 | 0（悲观，什么都没确认） |
+直接重置 `time.Timer` 在 Go 中存在排空 channel 的并发陷阱；记录一个截止时间点 `VoteDDL` 再用 10ms 周期巡检，重置只需一行 `n.VoteDDL = time.Now().Add(...)`，逻辑极简且无竞态：
 
-**修复过程**：
-- Leader 从 `nextIndex[i]` 开始发，`PrevLogIndex` 就是 `nextIndex[i] - 1`
-- Follower 一致性检查失败 → Leader 把 `nextIndex[i]` **减 1**，下次再试
-- 一直往前退，总有一天会退到双方一致的位置（最差退到 0，占位条目永远一致）
-- 检查通过 → Follower 删掉冲突部分、接上新日志 → Leader 更新 `matchIndex[i]` 和 `nextIndex[i]`
+```go
+// tick 检查是否超时；超时则原子完成发起选举的 4 件事，返回锁外可用的快照。
+func (n *Node) tick() (NodeState, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 
-### 🤔 思考题
+	// Leader 不需要选举超时；未到截止时间则跳过
+	if n.Role == Leader || time.Now().Before(n.VoteDDL) {
+		return NodeState{}, false
+	}
 
-**Q7-1**：用上面那张图手动推演一遍：B 的日志长度是 3，刚当选时 `nextIndex[A]` 是多少？要试几次才能修复成功？最终 A 的日志是什么样？
+	// 发起选举必须同步完成的 4 件事
+	n.Role = Candidate
+	n.CurrentTerm += 1
+	n.VotedFor = n.ID
+	n.resetTimeLocked() // 防止本轮平票卡死，到时可开启下一轮
 
-<details>
-<summary>参考答案</summary>
+	return n.stateLocked(), true
+}
 
-- 初始 `nextIndex[A] = 4`。
-- 第 1 次：`PrevLogIndex=3, PrevLogTerm=3`。A 的下标 3 任期是 2，不等于 3 → 失败，`nextIndex[A]` 退到 3。
-- 第 2 次：`PrevLogIndex=2, PrevLogTerm=1`，带上 `[3:w]`。A 的下标 2 任期是 1，相等 → 成功。A 发现下标 3 冲突，删掉下标 3 及之后的 `[2:z][2:k]`，接上 `[3:w]`。
-- 最终 A：`[1:x] [1:y] [3:w]`，和 B 一致。`matchIndex[A]=3`，`nextIndex[A]=4`。
-</details>
+// ticker 常驻后台：每 10ms 醒来巡检一次，收到 stopCh 关闭信号立即退出。
+func (n *Node) ticker() {
+	n.ResetTimer()
+	t := time.NewTicker(tickInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-n.stopCh:
+			return
+		case <-t.C:
+			if st, started := n.tick(); started {
+				fmt.Printf("节点 %d 在任期 %d 发起选举\n", st.ID, st.CurrentTerm)
+				go n.startElection(st.CurrentTerm) // 异步拉票，不阻塞巡检
+			}
+		}
+	}
+}
+```
 
-**Q7-2**：第 6 课里我们用的方法是"把 `PrevLogIndex` 之后的全删掉再接上"，它有什么问题？
+### 3.3 统一退位与当选初始化（`election.go`）
 
-<details>
-<summary>参考答案</summary>
+把“发现更大任期退回 Follower”收敛为一个辅助函数，杜绝多处复制粘贴时漏清 `VotedFor` 或漏重置计时器：
 
-网络会**乱序**。考虑这个顺序：
-1. Leader 发了一个请求 R1，带下标 2~3 的日志
-2. Leader 又发了 R2，带下标 2~5 的日志
-3. R2 先到，Follower 日志变成到下标 5
-4. R1 后到，Follower "删掉下标 1 之后的内容，接上 2~3"——下标 4、5 **被删掉了**！
+```go
+// stepDownLocked 发现更大任期时更新任期并退回 Follower；调用方必须已持有 n.mu。
+func (n *Node) stepDownLocked(term int, resetTimer bool) {
+	n.CurrentTerm = term
+	n.Role = Follower
+	n.VotedFor = -1
+	if resetTimer {
+		n.resetTimeLocked()
+	}
+}
 
-如果下标 4、5 已经提交了，这就是严重的数据丢失。
+// becomeLeaderLocked 当选时初始化每个 peer 的复制进度；调用方必须已持有 n.mu。
+func (n *Node) becomeLeaderLocked() {
+	n.Role = Leader
+	last := n.lastLogIndexLocked()
+	n.NextIndex = make(map[int]int, len(n.peers))
+	n.MatchIndex = make(map[int]int, len(n.peers))
+	for _, peer := range n.peers {
+		n.NextIndex[peer] = last + 1 // 乐观：假设 Follower 与自己一样新
+		n.MatchIndex[peer] = 0       // 悲观：尚未确认任何日志
+	}
+	n.MatchIndex[n.ID] = last // 自己的日志天然与自己一致
+}
+```
 
-**正确做法**：逐条比对新日志。如果 Follower 在这个下标已经有日志、并且任期相同，就跳过（说明已经有了）；只有遇到**任期冲突**时，才删掉这个位置及之后的所有日志，再把剩下的新日志接上。
-</details>
+### 3.4 并发拉票、防重复当选与过期回复过滤（`election.go`）
 
-**Q7-3**：Leader 收到成功回复后，`matchIndex[i]` 应该更新成多少？能直接用"自己当前日志长度"吗？
+这段代码完整示范了 Raft 中最容易写错的三个要点：**锁外发 RPC**、**重拿锁后检查状态是否过期**、**锁内计票并原子切换角色防重复启动心跳**：
 
-<details>
-<summary>参考答案</summary>
+```go
+func (n *Node) startElection(term int) {
+	n.mu.Lock()
+	if n.Role != Candidate || n.CurrentTerm != term {
+		n.mu.Unlock()
+		return
+	}
+	lastIndex := n.lastLogIndexLocked()
+	lastTerm := n.lastLogTermLocked()
+	n.mu.Unlock()
 
-不能。在等回复的这段时间里，Leader 可能又追加了新日志，但这些新日志并没有包含在这次请求里。
+	votes := 1 // 先算上自己的一票（后续读写全部受 n.mu 保护）
+	majority := (len(n.peers)+1)/2 + 1
 
-正确的值是：**这次请求的 `PrevLogIndex` + 这次请求携带的日志条数**。也就是"这次请求确认到哪里，就是哪里"。另外，因为回复可能乱序到达，只在新值比旧值大的时候才更新。
-</details>
+	for _, peer := range n.peers {
+		go func(peer int) {
+			args := &RequestVoteArgs{
+				Term:         term,
+				CandidateID:  n.ID,
+				LastLogIndex: lastIndex,
+				LastLogTerm:  lastTerm,
+			}
+			reply, err := n.net.SendRequestVote(n.ID, peer, args)
+			if err != nil {
+				return // 网络不可达/丢包，回复内容无意义，直接忽略
+			}
 
-### 🛠️ 动手任务 7
+			n.mu.Lock()
+			// 1) 铁律：回复里任期更大 → 立刻退位并重置计时器
+			if reply.Term > n.CurrentTerm {
+				n.stepDownLocked(reply.Term, true)
+				n.mu.Unlock()
+				return
+			}
 
-1. 当选时初始化 `nextIndex` 和 `matchIndex`。别忘了 Leader 自己的 `matchIndex`：它就是 Leader 自己日志的最后一个下标（每次 `Start` 追加日志后也要更新）。
-2. 修改 Leader 的发送逻辑：针对每个 Follower，根据 `nextIndex` 算出 `PrevLogIndex`、`PrevLogTerm` 和要发的日志（**记得拷贝切片**）。
-3. 处理回复：成功 → 按 Q7-3 更新两个数组；失败 → `nextIndex` 减 1（注意不要减到小于 1，并且考虑回复过期的情况）。
-4. 把 Follower 的追加逻辑改成 Q7-2 的正确做法。
+			// 2) 过滤过期回复：发 RPC 期间可能已当选、已收到心跳退位、或已进入下一任期
+			if n.Role != Candidate || n.CurrentTerm != term || reply.Term != term {
+				n.mu.Unlock()
+				return
+			}
 
-### ✅ 验收标准
+			// 3) 锁内计票，过半瞬间切为 Leader（后续多余赞成票会在第 2 步因 Role != Candidate 退出，避免重复启动心跳）
+			if !reply.VoteGranted {
+				n.mu.Unlock()
+				return
+			}
+			votes++
+			won := votes >= majority
+			if won {
+				n.becomeLeaderLocked()
+			}
+			n.mu.Unlock()
 
-- [ ] 断开一个 Follower，往 Leader 写 5 条命令，再把 Follower 连回来，它在 1 秒内补齐 5 条日志
-- [ ] 断开 Leader，往它（已经和别人失联的旧 Leader）写 3 条命令；同时往新 Leader 写 2 条不同的命令；然后把旧 Leader 连回来。最终所有节点日志一致，旧 Leader 写的那 3 条**被删掉了**
+			if won {
+				n.startHeartbeat(term) // 锁外立刻发首轮心跳并进入心跳循环
+			}
+		}(peer)
+	}
+}
+```
 
-> 第二条可能让你不安："写进去的数据被删了？" 别急，那 3 条从来没有**提交**过，客户端也不应该认为它们写成功了。这就是下一课的内容。
+### 3.5 投票者处理逻辑（`election.go`）
+
+投票必须同时满足 **3 个条件**：任期合法 + 候选人日志至少和自己一样新 + 本任期未投给别人。
+
+```go
+func (n *Node) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	reply := &RequestVoteReply{}
+
+	// 1) 任期比我小 → 直接拒绝
+	if args.Term < n.CurrentTerm {
+		reply.Term = n.CurrentTerm
+		return reply
+	}
+	// 2) 任期比我大 → 退回 Follower 并清空选票
+	// 注意：仅当原角色是 Leader 时才在退位时重置计时器（Leader 原本的 VoteDDL 早已过期，
+	// 避免退位后即使下面拒票也立刻超时重选）；普通 Follower 不应被日志落后的高任期候选人白白重置计时器。
+	if args.Term > n.CurrentTerm {
+		n.stepDownLocked(args.Term, n.Role == Leader)
+	}
+
+	// 3) 安全规则一（选举限制）：先比最后一条日志任期，任期相同再比长度
+	lastIndex := n.lastLogIndexLocked()
+	lastTerm := n.lastLogTermLocked()
+	logUpToDate := args.LastLogTerm > lastTerm ||
+		(args.LastLogTerm == lastTerm && args.LastLogIndex >= lastIndex)
+
+	// 4) 一任期一票（重复请求同一候选人幂等同意）；真正投出票时重置选举计时器
+	if logUpToDate && (n.VotedFor == -1 || n.VotedFor == args.CandidateID) {
+		n.VotedFor = args.CandidateID
+		n.resetTimeLocked()
+		reply.VoteGranted = true
+	}
+	reply.Term = n.CurrentTerm
+	return reply
+}
+```
+
+### 3.6 当选后立即心跳与周期维持（`election.go`）
+
+> **细节**：当选后必须**立刻发送第一轮心跳**，不能先等 100ms，否则可能还没来得及宣告当选就有 Follower 超时开启下一任期。
+
+```go
+func (n *Node) startHeartbeat(term int) {
+	select {
+	case <-n.stopCh:
+		return
+	default:
+	}
+
+	n.mu.Lock()
+	if n.Role != Leader || n.CurrentTerm != term {
+		n.mu.Unlock()
+		return
+	}
+	n.mu.Unlock()
+
+	n.sendAppendEntries(term) // 当选后立刻发第一轮
+
+	t := time.NewTicker(heartbeatInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-n.stopCh:
+			return
+		case <-t.C:
+			n.mu.Lock()
+			alive := n.Role == Leader && n.CurrentTerm == term
+			n.mu.Unlock()
+			if !alive {
+				return // 已退位或任期已变，自动结束旧心跳协程
+			}
+			n.sendAppendEntries(term)
+		}
+	}
+}
+```
 
 ---
 
-## 第 8 课　提交与应用
+## 4. 日志复制、冲突修复与快速回退
 
-### 📖 讲解
+### 4.1 哨兵条目与日志匹配特性
 
-日志写进去不代表"成功"。上一课你亲眼看到了，旧 Leader 上的日志会被删掉。那什么时候才算真正成功？
+每个节点的 `Log` 初始化为 `[]LogEntry{{Term: 0}}`（下标 `0` 是占位哨兵），真实日志从下标 `1` 开始：
+- 与论文下标（1-based）完全对齐，消除空日志的边界特判；
+- 最差回退到 `PrevLogIndex = 0, PrevLogTerm = 0`，双方下标 `0` 永远匹配。
 
-> **一条日志被复制到多数派节点上，就称为"已提交（Committed）"。已提交的日志永远不会丢失，可以安全地交给状态机执行。**
+**日志匹配特性（Log Matching Property）**：
+1. 同一任期中，Leader 在同一下标最多只写一条日志且不会修改；
+2. 每次追加都经过一致性检查（要求前一条下标和任期完全相同）。
 
-两个新字段：
-- `commitIndex`：已知已提交的最大下标
-- `lastApplied`：已经交给状态机执行到的下标
+由数学归纳法可得：**只要两个节点的日志在某个下标处任期相同，那么从下标 0 到该下标的所有日志必定完全一致。**
 
-永远满足 `lastApplied ≤ commitIndex`。
+### 4.2 客户端写入入口 `Start`（`replication.go`）
 
-**Leader 怎么推进 `commitIndex`？** 每次 `matchIndex` 更新后检查：对于某个下标 N，如果**超过半数**节点（包括 Leader 自己）的 `matchIndex ≥ N`，就可以把 `commitIndex` 推进到 N。
+- 非 Leader（包括选举分裂无主期间）**直接拒绝**（返回 `isLeader = false`），由客户端等待退避后重试；
+- Leader 追加到自己日志、更新自己的 `MatchIndex[n.ID]`，**解锁后立刻触发一轮异步复制**，不必白等下一个 100ms 心跳周期。
 
-**Follower 怎么知道哪些日志提交了？** Leader 在每次 `AppendEntries` 里附带自己的 `commitIndex`（字段名 `LeaderCommit`）。Follower 据此更新自己的 `commitIndex`，但不能超过自己确认和 Leader 一致的最后一条日志的下标。
+```go
+func (n *Node) Start(command string) (index, term int, isLeader bool) {
+	n.mu.Lock()
+	if n.Role != Leader {
+		term = n.CurrentTerm
+		n.mu.Unlock()
+		return -1, term, false
+	}
+	n.Log = append(n.Log, LogEntry{Term: n.CurrentTerm, Command: command})
+	if n.MatchIndex == nil {
+		n.MatchIndex = make(map[int]int)
+	}
+	index = len(n.Log) - 1
+	term = n.CurrentTerm
+	n.MatchIndex[n.ID] = index
+	hasNet := n.net != nil
+	n.mu.Unlock()
 
-**怎么"应用"？** 每个节点开一个专门的后台 goroutine（叫它 `applier`），只做一件事：发现 `lastApplied < commitIndex`，就把中间这些日志**按顺序**通过一个 channel（叫 `applyCh`）发出去，然后更新 `lastApplied`。channel 另一头就是状态机。
-
-```mermaid
-sequenceDiagram
-    participant C as 客户端
-    participant L as Leader
-    participant F1 as Follower1
-    participant F2 as Follower2
-    C->>L: Start(set x=1)
-    L->>L: 追加到日志 下标5
-    L->>F1: AppendEntries 带下标5
-    L->>F2: AppendEntries 带下标5
-    F1-->>L: 成功
-    Note over L: Leader和F1共2票，过半，commitIndex=5
-    L->>L: applier 应用下标5
-    L->>F1: 下次心跳 LeaderCommit=5
-    L->>F2: 下次心跳 LeaderCommit=5
-    Note over F1,F2: 更新 commitIndex 并应用
+	if hasNet {
+		go n.sendAppendEntries(term) // 立即复制，降低写入延迟
+	}
+	return index, term, true
+}
 ```
 
-### 🤔 思考题
+### 4.3 Follower 处理 `AppendEntries`（`replication.go`）
 
-**Q8-1**：为什么 Follower 更新 `commitIndex` 时，不能超过"自己确认一致的最后一条日志"？直接设成 `LeaderCommit` 不行吗？
+这段代码集中了日志复制接收方的 **5 个关键细节**：
 
-<details>
-<summary>参考答案</summary>
+1. **合法任期不清空同任期 `VotedFor`**：只有 `args.Term > n.CurrentTerm` 才清空 `VotedFor`；若 `args.Term == n.CurrentTerm`，即使是同任期 `Candidate` 也要退回 `Follower` 并重置计时器，但保留 `VotedFor`。
+2. **一致性检查 + 快速回退提示**：
+   - 日志太短（`PrevLogIndex >= len(n.Log)`）→ 返回 `ConflictTerm = -1, ConflictIndex = len(n.Log)`；
+   - 该位置任期冲突 → 向前扫出该冲突任期的第一条下标，返回 `ConflictTerm` 和 `ConflictIndex`。
+3. **逐条比对、遇冲突才截断（防乱序删日志）**：绝不能无脑 `n.Log = n.Log[:PrevLogIndex+1]`，否则网络乱序时（长包 R2 先到、短包 R1 后到）会把已追加甚至已提交的尾部日志误删。
+4. **累积推进 `CommitIndex`**：Follower 只能将 `CommitIndex` 推进到 `min(args.LeaderCommit, args.PrevLogIndex + len(args.Entries))`——即**不能超过本次请求实际验证一致的最后一条**，避免把尾部尚未清理的脏日志误提交。
+5. **事件驱动唤醒 `applier`**：`CommitIndex` 真正前移时才调用 `n.notifyApply()`。
 
-Follower 的日志可能还落后于 Leader，或者末尾还带着没被清理掉的脏数据。如果直接把 `commitIndex` 设成 `LeaderCommit`，可能会把那些还没和 Leader 对齐的日志当成已提交，交给状态机执行，就执行了错误的命令。
+```go
+func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 
-只有经过这次一致性检查确认过的部分（到 `PrevLogIndex` + 新日志条数为止）才是可信的。
-</details>
+	if args.Term < n.CurrentTerm {
+		return &AppendEntriesReply{Term: n.CurrentTerm} // 过期 Leader，拒绝
+	}
+	if args.Term > n.CurrentTerm {
+		n.CurrentTerm = args.Term
+		n.VotedFor = -1
+	}
 
-**Q8-2**：`applier` 往 channel 发送时，应不应该持有节点锁？
+	// 任期合法：确认 Leader 存活，Candidate 同任期也退回 Follower
+	n.Role = Follower
+	n.resetTimeLocked()
 
-<details>
-<summary>参考答案</summary>
+	// 一致性检查 + 快速回退提示
+	if args.PrevLogIndex < 0 {
+		return &AppendEntriesReply{Term: n.CurrentTerm}
+	}
+	if args.PrevLogIndex >= len(n.Log) {
+		return &AppendEntriesReply{
+			Term:          n.CurrentTerm,
+			ConflictTerm:  -1,
+			ConflictIndex: len(n.Log),
+		}
+	}
+	if n.Log[args.PrevLogIndex].Term != args.PrevLogTerm {
+		conflictTerm := n.Log[args.PrevLogIndex].Term
+		conflictIndex := args.PrevLogIndex
+		for conflictIndex > 1 && n.Log[conflictIndex-1].Term == conflictTerm {
+			conflictIndex--
+		}
+		return &AppendEntriesReply{
+			Term:          n.CurrentTerm,
+			ConflictTerm:  conflictTerm,
+			ConflictIndex: conflictIndex,
+		}
+	}
 
-不应该。如果 channel 另一头的状态机处理得慢，发送就会阻塞。持锁阻塞意味着整个节点都卡住：收不了心跳、投不了票，最后被集群当作挂了。
+	// 逐条比对：相同任期跳过，遇到任期冲突才截断并接上剩余条目
+	for i, entry := range args.Entries {
+		idx := args.PrevLogIndex + 1 + i
+		if idx < len(n.Log) {
+			if n.Log[idx].Term == entry.Term {
+				continue
+			}
+			n.Log = n.Log[:idx] // 发现冲突，截断此处及之后的所有脏日志
+		}
+		n.Log = append(n.Log, args.Entries[i:]...)
+		break
+	}
 
-正确做法：持锁时把要应用的日志**拷贝**出来、更新 `lastApplied`，解锁，再逐条发送。
-</details>
+	// 推进提交水位线：不超过本次确认一致的最后一条
+	lastNew := args.PrevLogIndex + len(args.Entries)
+	if args.LeaderCommit > n.CommitIndex {
+		newCommit := args.LeaderCommit
+		if newCommit > lastNew {
+			newCommit = lastNew
+		}
+		if newCommit > n.CommitIndex {
+			n.CommitIndex = newCommit
+			n.notifyApply()
+		}
+	}
 
-**Q8-3**：`applier` 怎么知道"有新日志提交了"？一直循环检查太浪费 CPU，有什么更好的办法？
+	return &AppendEntriesReply{Term: n.CurrentTerm, Success: true}
+}
+```
 
-<details>
-<summary>参考答案</summary>
+### 4.4 Leader 发送日志与快速回退（`replication.go`）
 
-可以用 `sync.Cond`（条件变量）：`applier` 在 `commitIndex` 没变时调用 `Wait()` 睡眠；其他地方推进 `commitIndex` 后调用 `Signal()` 唤醒它。
+**三个容易踩坑的点**：
+1. **锁内拷贝每个 peer 的切片**：`append([]LogEntry(nil), n.Log[next:]...)`，避免和 `n.Log` 共享底层数组。
+2. **成功回复更新 `MatchIndex` 不能用 `len(n.Log)-1`**：等回复期间 Leader 可能又追加了新日志；必须用本次请求实际确认的位置 `args.PrevLogIndex + len(args.Entries)`，并且只增不减（防乱序回复把 `MatchIndex` 倒退）。
+3. **失败回退加守卫 `n.NextIndex[peer] == req.prevIndex+1`**：防止针对同一位置的重复失败回复反复修改 `NextIndex`。
 
-如果暂时不熟悉条件变量，每 10ms 检查一次也完全可以。先求正确，再求优雅。
-</details>
+```go
+func (n *Node) sendAppendEntries(term int) {
+	type request struct {
+		peer      int
+		prevIndex int
+		prevTerm  int
+		entries   []LogEntry
+		commit    int
+	}
 
-### 🛠️ 动手任务 8
+	n.mu.Lock()
+	if n.Role != Leader || n.CurrentTerm != term {
+		n.mu.Unlock()
+		return
+	}
+	last := len(n.Log) - 1
+	reqs := make([]request, 0, len(n.peers))
+	for _, peer := range n.peers {
+		next := n.NextIndex[peer]
+		if next < 1 {
+			next = 1
+		}
+		if next > last+1 {
+			next = last + 1
+		}
+		prevIndex := next - 1
+		reqs = append(reqs, request{
+			peer:      peer,
+			prevIndex: prevIndex,
+			prevTerm:  n.Log[prevIndex].Term,
+			entries:   append([]LogEntry(nil), n.Log[next:]...), // 必须独立拷贝
+			commit:    n.CommitIndex,
+		})
+	}
+	n.mu.Unlock()
 
-1. 加上 `commitIndex`、`lastApplied` 两个字段，以及 `applyCh`。
-2. 实现 Leader 推进 `commitIndex` 的逻辑。
-3. `AppendEntries` 请求加上 `LeaderCommit`；Follower 按 Q8-1 更新自己的 `commitIndex`。
-4. 实现 `applier` goroutine。
-5. 在 `main` 里给每个节点的 `applyCh` 接一个消费者，打印"节点 X 应用了下标 Y：命令 Z"。
+	for _, req := range reqs {
+		go func(req request) {
+			args := &AppendEntriesArgs{
+				Term:         term,
+				PrevLogIndex: req.prevIndex,
+				PrevLogTerm:  req.prevTerm,
+				Entries:      req.entries,
+				LeaderCommit: req.commit,
+			}
+			reply, err := n.net.SendAppendEntries(n.ID, req.peer, args)
+			if err != nil {
+				return
+			}
 
-### ✅ 验收标准
+			n.mu.Lock()
+			defer n.mu.Unlock()
 
-- [ ] 提交 3 条命令，三个节点都**按相同顺序**打印出这 3 条命令
-- [ ] 3 节点断开 1 个 Follower，仍然能提交
-- [ ] 3 节点断开 2 个，Leader 调用 `Start` 后，日志**不会被应用**；把节点连回来后，日志被应用
+			// 1) 铁律：发现更大任期立刻退位
+			if reply.Term > n.CurrentTerm {
+				n.stepDownLocked(reply.Term, true)
+				return
+			}
+			// 2) 过滤过期回复
+			if n.Role != Leader || n.CurrentTerm != term {
+				return
+			}
+
+			// 3) 成功：单调推进 MatchIndex，顺带尝试推进 CommitIndex
+			if reply.Success {
+				newMatch := args.PrevLogIndex + len(args.Entries)
+				if newMatch > n.MatchIndex[req.peer] {
+					n.MatchIndex[req.peer] = newMatch
+				}
+				n.NextIndex[req.peer] = n.MatchIndex[req.peer] + 1
+				n.advanceCommitLocked()
+				return
+			}
+
+			// 4) 一致性检查失败：按快速回退提示跳过整段缺失或冲突任期
+			if n.NextIndex[req.peer] == req.prevIndex+1 {
+				if reply.ConflictIndex > 0 {
+					next := reply.ConflictIndex
+					if reply.ConflictTerm > 0 {
+						// 若 Leader 也包含该冲突任期，直接从该任期最后一条的下一格开始发
+						for i := len(n.Log) - 1; i >= 1; i-- {
+							if n.Log[i].Term == reply.ConflictTerm {
+								next = i + 1
+								break
+							}
+						}
+					}
+					if next < 1 {
+						next = 1
+					}
+					n.NextIndex[req.peer] = next
+				} else if n.NextIndex[req.peer] > 1 {
+					n.NextIndex[req.peer]--
+				}
+			}
+		}(req)
+	}
+}
+```
+
+#### 快速回退 2 轮追平推演
+
+```
+下标:      0    1      2        3        4        5
+Leader:   [0] [1:a] [4:x1]   [4:x2]   [4:x3]   [4:x4]    (初始 nextIndex = 6)
+Follower: [0] [1:a] [2:d1]   [2:d2]   [2:d3]   [2:d4]    (4 条旧任期脏日志)
+```
+
+| 轮次 | Leader 发送 | Follower 响应 | Leader 更新 `nextIndex` |
+|:---:|---|---|---|
+| 第 1 轮 | `PrevLogIndex=5, PrevLogTerm=4, Entries=[]` | 下标 5 任期是 2 ≠ 4 → 往前找到任期 2 首条下标 2，回复 `ConflictTerm=2, ConflictIndex=2` | Leader 查自己日志没有任期 2 → 直接把 `nextIndex` 从 **6 跳到 2**（跳过全部 4 条脏日志） |
+| 第 2 轮 | `PrevLogIndex=1, PrevLogTerm=1, Entries=[x1..x4]` | 下标 1 匹配 → 截断下标 2..5 的脏日志并接上 `x1..x4` → 回复 `Success=true` | `MatchIndex=5, NextIndex=6`，一次性追平 |
+
+*(如果按逐格回退，这一段需要失败 4 轮 + 成功 1 轮共 5 轮；如果冲突了 1000 条旧日志，快速回退依然只需 2 轮。)*
 
 ---
 
-## 第 9 课　安全性：两条救命规则
+## 5. 提交推进与事件驱动应用
 
-恭喜！到这里你的 Raft 已经"能跑"了。但它还**不安全**：在某些特殊的故障顺序下，**已提交的日志会被覆盖**。这一课我们用两个场景推演来发现问题，并补上两条规则。
+### 5.1 双水位线与“类 TCP 累积确认”
 
-### 📖 先学会看图
+```
+Log:  [0]  [1]  [2]  [3]  [4]  [5]
+                     ^         ^
+                LastApplied  CommitIndex
+           (已送进 ApplyCh)  (已过半持久化，永不丢失)
+```
 
-本课的推演全部采用论文 Figure 8 的画法：
+- **永远满足** `LastApplied <= CommitIndex`。
+- **类似 TCP 累积确认**：Leader 不需要逐条发“提交下标 2”“提交下标 3”，只需在 `AppendEntries` 里带上最新水位线 `LeaderCommit = 3`。即使上一任 Leader 提交下标 2 后还没广播就宕机，新 Leader 提交当前任期的下标 3 后，Follower 收到 `LeaderCommit = 3` 会一次性把下标 2 和 3 按顺序全部应用。
+
+### 5.2 Leader 推进 `CommitIndex`（`commit.go`）
+
+从末尾往前找最大的 `idx`：既要超过半数节点的 `MatchIndex >= idx`，**又必须满足 `n.Log[idx].Term == n.CurrentTerm`**（安全规则二，原因见第 6 章 Figure 8）：
+
+```go
+func (n *Node) advanceCommitLocked() {
+	last := len(n.Log) - 1
+	clusterSize := len(n.peers) + 1
+
+	for idx := last; idx > n.CommitIndex; idx-- {
+		// 安全规则二：只直接提交当前任期的日志；旧任期日志随当前任期日志间接提交
+		if n.Log[idx].Term != n.CurrentTerm {
+			continue
+		}
+		count := 1 // Leader 自己算一票
+		for _, peer := range n.peers {
+			if n.MatchIndex[peer] >= idx {
+				count++
+			}
+		}
+		if count > clusterSize/2 {
+			n.CommitIndex = idx
+			n.notifyApply()
+			return
+		}
+	}
+}
+```
+
+### 5.3 事件驱动 `applier` 与锁外发送（`commit.go`）
+
+- **为什么用容量为 1 的 `applyNotify`？**
+  - `notifyApply()` 使用 `select { case n.applyNotify <- struct{}{}: default: }`，永远不会阻塞持锁调用方；
+  - 哪怕 `applier` 正在锁外往 `ApplyCh` 发消息期间又有新日志提交，缓冲槽里会留住 1 个信号，`applier` 回到循环立刻再扫一次，**零轮询、零漏唤醒**；
+  - 配合 `case <-n.stopCh:`，退出时比 `sync.Cond` 更简洁安全。
+- **为什么要锁外写 `ApplyCh`？**
+  - 如果状态机消费慢导致 `ApplyCh` 满而阻塞，持锁发送会把整个节点锁死（收不了心跳也投不了票）。因此只在锁内拷贝消息切片并推进 `LastApplied`，解锁后再逐条发送。
+
+```go
+func (n *Node) applier() {
+	for {
+		select {
+		case <-n.stopCh:
+			return
+		case <-n.applyNotify:
+			n.applyCommitted()
+		}
+	}
+}
+
+func (n *Node) applyCommitted() {
+	n.mu.Lock()
+	end := n.CommitIndex
+	if end >= len(n.Log) {
+		end = len(n.Log) - 1
+	}
+	if end <= n.LastApplied {
+		n.mu.Unlock()
+		return
+	}
+
+	start := n.LastApplied + 1
+	msgs := make([]ApplyMsg, 0, end-start+1)
+	for i := start; i <= end; i++ {
+		entry := n.Log[i]
+		msgs = append(msgs, ApplyMsg{
+			Index:   i,
+			Term:    entry.Term,
+			Command: entry.Command,
+		})
+	}
+	n.LastApplied = end
+	n.mu.Unlock()
+
+	for _, msg := range msgs {
+		select {
+		case n.ApplyCh <- msg:
+		case <-n.stopCh:
+			return
+		}
+	}
+}
+```
+
+---
+
+## 6. 安全性图解：为什么两条规则缺一不可
+
+只实现“选举 + 复制 + 多数派提交”还不够安全：在特定故障顺序下，**已经提交给客户端的数据仍可能被新 Leader 覆盖**。下面用论文原图画法彻底讲清两条救命规则。
+
+### 6.1 读图约定（先消除所有看图歧义）
 
 ```
         1  2  3
@@ -720,16 +844,16 @@ Follower 的日志可能还落后于 Leader，或者末尾还带着没被清理�
   S3   [1]
 ```
 
-- **每一行是一台服务器**，从左往右是它的日志；**顶部的数字是日志下标**
-- **格子里的数字是这条日志写入时的任期**（不是命令内容）
-- `*` 表示当前 Leader，`x` 表示宕机/断网，`--` 表示日志为空
-- 同一列里数字相同 = 同一条日志（第 6 课的日志匹配特性）
+- **每一行是一台服务器**，从左往右是它的日志；**顶部的 `1 2 3` 是日志下标**。
+- **方框里的数字是该日志写入时的任期号**（不是命令内容）。
+- `*` 表示该阶段结束时的 Leader，`x` 表示宕机/断网，`--` 表示日志为空。
+- **关键约定：每一格 `(a)` `(b)` `(c)` 画的都是“该阶段所有动作（选举 + 写入/复制）全部完成后的最终快照”**，而不是拉票那一瞬间的状态。
 
-比如上图读作：S1 是 Leader，日志有 3 条，任期分别是 1、2、4；S2 只有前 2 条；S3 只有第 1 条。
+---
 
-### 场景一：日志落后的节点当选
+### 6.2 规则一：选举限制（解决“日志落后节点当选覆盖已提交数据”）
 
-3 个节点 A、B、C：
+#### 反例场景（3 节点 A、B、C，假设没有规则一）
 
 ```
        (a)           (b)           (c)
@@ -739,47 +863,32 @@ Follower 的日志可能还落后于 Leader，或者末尾还带着没被清理�
   C    -- x          --*           [2]*
 ```
 
-| 图 | 发生了什么 |
+| 阶段快照 | 发生了什么 |
 |:---:|---|
-| **(a)** | A 是任期 1 的 Leader，把 `x=1` 写在下标 1，复制给了 B。3 台里有 2 台，**过半，已提交**，客户端收到"成功"。C 断网了，日志是空的 |
-| **(b)** | A 挂了。C 恢复网络，超时发起选举（任期 2），向 B 拉票。按第 5 课的规则，B 这个任期还没投过票，**投给了 C**。C 拿到 2 票，当选 |
-| **(c)** | 客户端往 C 写入 `y=2`，C 把它放在自己的下标 1（任期 2）。复制给 B 时，B 下标 1 的任期是 1，和 2 冲突 → 按"一切以 Leader 为准"，B 的 `[1]` 被删掉，换成 `[2]` |
+| **(a)** | A 是任期 1 的 Leader，写入 `x=1` 到下标 1 并复制给 B（2/3 过半，**已提交**）。C 断网，日志为空。 |
+| **(b)** | A 挂了。C 恢复后以任期 2 向 B 拉票。如果没有规则一，B 本任期未投票就投给 C，**日志为空的 C 当选**。 |
+| **(c)** | C 收到新命令 `y=2` 写在下标 1（任期 2），复制给 B 时覆盖掉 B 的 `[1]`。**已提交的 `x=1` 永久丢失！** |
 
-**一条已经提交、已经告诉客户端"成功"的数据，丢了。**
+#### 规则一（对应 `election.go` 的 `HandleRequestVote`）
 
-### 🤔 思考题
+> **投票者只把票投给日志“至少和自己一样新”的候选人：**
+>
+> ```go
+> logUpToDate := args.LastLogTerm > lastTerm ||
+>     (args.LastLogTerm == lastTerm && args.LastLogIndex >= lastIndex)
+> ```
 
-**Q9-1**：问题出在哪一张图？应该加一条什么规则来阻止它？
+**安全性证明**：已提交日志必在多数派 A 上，当选必须拿到多数派 B 的选票；A 与 B 必有重叠节点，它手里有已提交日志，会拒绝任何日志比自己旧的候选人。因此**能当选的人一定拥有所有已提交日志**。回到图 (b)：B 的日志 `(Term=1, Index=1)` 比 C（空）新，B 拒绝投票，C 无法当选，最终 B 当选保住 `x=1`。
 
-<details>
-<summary>参考答案</summary>
+---
 
-问题出在 **(b)**：B 的日志是 `[1]`，C 的日志是空的，B 却把票投给了一个**日志比自己旧**的候选人。
+### 6.3 规则二：只直接提交当前任期日志（论文 Figure 8 完整拆解）
 
-**规则一：选举限制。投票者只把票投给日志"至少和自己一样新"的候选人。**
+就算加上了规则一，如果 Leader 允许通过“数副本过半”去**直接提交旧任期的日志**，依然会丢数据。下面是论文中著名的 **Figure 8**（5 节点 S1～S5）：
 
-为此，`RequestVote` 请求要加上候选人**最后一条日志的下标和任期**（`LastLogIndex`、`LastLogTerm`）。
+![Raft 论文 Figure 8](docs/images/raft-figure8.png)
 
-"更新"的定义：
-- 先比最后一条日志的**任期**，任期大的更新
-- 任期相同，再比**日志长度**，长的更新
-
-**为什么这就够了？** 已提交的日志一定在多数派上；候选人要当选也必须拿到多数派的票。两个多数派必有重叠——这个重叠的节点手里有那条已提交的日志，它会拒绝给日志更旧的候选人投票。所以**能当选的人，一定拥有所有已提交的日志**。
-
-又一次用到了"多数派必重叠"。
-
-**回到图 (b) 验证一下**：B 的最后一条日志是任期 1、下标 1；C 是空的。B 比 C 新，拒绝投票。C 只有自己 1 票，当选不了。过一会儿 B 超时，以任期 2 发起选举，C 的日志不比 B 新，投给 B。B 当选，`x=1` 保住了。
-</details>
-
-### 场景二：论文中著名的 Figure 8
-
-这个场景更隐蔽：**就算已经加上了规则一，已提交的日志仍然可能丢。**
-
-5 个节点 S1～S5。下面是论文原图：
-
-![Raft 论文 Figure 8](images/raft-figure8.png)
-
-对应的文字版（逐格对应，`*` 是 Leader，`x` 是宕机）：
+对应的等宽文字版（与上图逐格一致）：
 
 ```
        (a)          (b)          (c)          (d)          (e)
@@ -791,195 +900,138 @@ Follower 的日志可能还落后于 Leader，或者末尾还带着没被清理�
   S5   [1]          [1][3]*      [1][3] x     [1][3]*      [1][3]
 ```
 
-> 注意：**(d) 和 (e) 不是先后关系，而是从 (c) 出发的两种不同结局。** (d) 是错误做法导致的灾难，(e) 是正确做法。
+> **消除两大常见误解：**
+> 1. **关于图 (b) 和图 (c) 的时间顺序**：节点只有在**当选 Leader 之后**才能写新日志！所以图 (b) 中 S5 **拉票时**手里只有 `[1]`（当选后才写下 `[3]`）；图 (c) 中 S1 **拉票时**手里只有 `[1][2]`（还没写 `[4]`），当选任期 4 的 Leader **之后**才复制 `[2]` 给 S3 并写下 `[4]`。
+> 2. **关于图 (d) 和图 (e) 的关系**：**(d) 和 (e) 不是先后步骤，而是从 (c) 出发的两种互斥结局**——(d) 是“错误提交旧任期日志”导致的灾难，(e) 是“遵守规则二”的正确结果。
 
-#### 逐格推演
+#### 前半段推演：(a) → (b) → (c)
 
-| 图 | 发生了什么 | 谁投的票？符合规则一吗？ |
+| 阶段快照 | 慢动作过程（注意选举与写入的先后顺序） | 谁投的票？为什么符合规则一？ |
 |:---:|---|---|
-| **(a)** | S1 是任期 2 的 Leader，在下标 2 写入 `[2]`，只复制给了 S2 | —— |
-| **(b)** | S1 挂了。S5 以任期 3 当选，在下标 2 写入 `[3]`，还没复制出去 | S3、S4、S5 投票。此时它们最后一条都是 `[1]`，一样新，符合规则一 |
-| **(c)** | S5 挂了。S1 恢复，以任期 4 当选。它继续把旧的 `[2]` 复制给 S3；同时收到一条新命令，写在下标 3 的 `[4]`（还只在 S1 上） | S1、S2、S3 投票。S1 最后一条是 `[2]`，比 S3 的 `[1]` 新，和 S2 一样新 |
+| **(a)** | S1 当选任期 2 Leader → 在下标 2 写 `[2]` → 只来得及复制给 S2。 | —— |
+| **(b)** | S1 宕机 → S5 **拿着 `[1]` 拉票**，当选任期 3 Leader → 当选后在下标 2 写 `[3]`（未复制出去）。 | S3、S4、S5 投票。拉票时三者最后一条都是 `[1]`，一样新，符合规则一。 |
+| **(c)** | S5 宕机 → S1 恢复，**拿着 `[1][2]` 拉票**（此时还没有 `[4]`！）当选任期 4 Leader → 当选后把旧的 `[2]` 复制给 S3，同时收到新命令在自己下标 3 写下 `[4]`（尚未复制）。 | S1、S2、S3 投票。拉票时 S1 最后一条是 `[2]`，比 S3 的 `[1]` 新、与 S2 一样新，符合规则一。 |
 
-⚠️ **关键时刻在 (c)**：`[2]` 已经在 S1、S2、S3 上了，**5 台里有 3 台，过半！** S1 能不能就此宣布"下标 2 已提交"？
+⚠️ **生死分叉点在图 (c)**：此时旧任期日志 `[2]` 已经存在于 S1、S2、S3（3/5 过半！），S1 能不能直接宣布“下标 2 已提交”？
 
-| 结局 | 发生了什么 | 结果 |
+#### 两种互斥结局对比：(c) → (d) ❌ vs (c) → (e) ✅
+
+| 结局 | 发生了什么 | 为什么会发生 / 为什么安全 |
 |:---:|---|---|
-| **(d)** ❌ | **假如 S1 认为 `[2]` 已提交**，然后又挂了。S5 恢复，以任期 5 当选，把自己那条旧的 `[3]` 复制给所有人，**覆盖了大家下标 2 上的 `[2]`**（S1 恢复后也会被覆盖） | S2、S3、S4 投票给 S5：S5 最后一条是 `[3]`，任期 3 比 S2、S3 的 `[2]`、S4 的 `[1]` 都大，规则一拦不住。**"已提交"的 `[2]` 丢了** |
-| **(e)** ✅ | S1 **不靠数副本提交旧的 `[2]`**，而是先把当前任期的 `[4]` 也复制到多数派（S1、S2、S3）。`[4]` 过半时提交下标 3，下标 2 **跟着一起提交** | 之后 S5 再想当选：S1、S2、S3 的最后一条是 `[4]`，比 S5 的 `[3]` 新，都拒绝投票。S5 最多拿到 S4 和自己 2 票，**选不上**，`[2]` 安全了 |
+| **(d) ❌ 灾难** | **假如 S1 靠数副本直接提交了旧的 `[2]`**，随后 S1 宕机。S5 恢复后以任期 5 发起选举当选，并用自己的 `[3]` 覆盖了所有人下标 2 的 `[2]`（S1 恢复后也会被覆盖）。 | S2、S3、S4 投票给 S5：因为 S5 最后一条是 `[3]`，任期 3 > S2/S3 的 `[2]` > S4 的 `[1]`，**规则一拦不住！已提交的 `[2]` 永久丢失。** |
+| **(e) ✅ 安全** | **S1 忍住不提交旧的 `[2]`**，直到把**当前任期 4 的 `[4]`** 也复制到多数派（S1、S2、S3），提交下标 3 时顺带间接提交下标 2。 | 此后 S5 再想当选：S1、S2、S3 最后一条都是 `[4]`，任期 4 > S5 的 `[3]`，全部拒绝投票。S5 最多拿 2 票永远选不上，**`[2]` 彻底安全！** |
 
-> 💡 **一句话看懂 Figure 8：副本数过半 ≠ 安全。**
->
-> 一条日志会不会被覆盖，取决于**有没有一个"最后一条任期更大"的节点能当选**。旧任期的 `[2]` 副本再多，也挡不住手里有 `[3]` 的 S5；而当前任期的 `[4]` 一旦过半，多数派的最后一条就都是任期 4，任何没有它的候选人都凑不够票。
+> **一句话本质**：**旧任期日志副本过半 ≠ 安全**，因为它挡不住手里握着更大旧任期日志（`[3]`）的候选人；**只有当前任期日志（`[4]`）过半**，才能保证多数派的日志末尾任期都不小于当前任期，彻底封死任何不含该日志的候选人。
 
-**Q9-2**：从 (d) 和 (e) 的对比中，能总结出什么规则？
+#### 规则二（对应 `commit.go` 的 `advanceCommitLocked`）
 
-<details>
-<summary>参考答案</summary>
+> **Leader 只能通过“数副本过半”直接提交当前任期（`log[N].Term == CurrentTerm`）的日志；旧任期日志在当前任期新日志提交后跟着间接提交。**
 
-问题出在 **(c)→(d)**：S1 在任期 4 里，通过"数副本个数"的方式提交了一条**旧任期（任期 2）**的日志。旧任期的日志即使过半了，也仍然可能被一个拥有更高任期日志的节点（S5 的 `[3]`）覆盖。
-
-**规则二：Leader 只通过"数副本"的方式提交自己当前任期的日志。**
-
-旧任期的日志不能单独提交。但当前任期的某条新日志一旦过半提交了，它前面的所有日志（包括旧任期的）也就**跟着一起**提交了——日志匹配特性保证了前面的都一致。这正是图 (e) 的做法。
-
-落到代码上就一句话：Leader 推进 `commitIndex` 时，遇到 `log[N].Term != currentTerm` 的下标 N，**不要**因为它副本过半就提交。
-
-如果暂时没完全理解，没关系，先把规则实现上，以后回头读论文 5.4.2 节。很多人都是第二遍、第三遍才真正看懂这一节的。
-</details>
-
-### 🛠️ 动手任务 9
-
-1. `RequestVote` 请求加上 `LastLogIndex`、`LastLogTerm`。投票者在原来两条规则的基础上，加上"日志至少一样新"的检查。
-2. Leader 推进 `commitIndex` 时，只考虑**任期等于当前任期**的日志。
-
-### ✅ 验收标准
-
-- [ ] 复现**场景一**：3 节点，断开 C → 往 Leader 写数据并确认已提交 → 断开 Leader → 连上 C。观察 C 是否能当选（应该不能，B 应该当选），`x=1` 不能丢
-- [ ] 回到第 5～8 课，把所有验收项重新跑一遍，确保没有改坏
-
-<details>
-<summary>💡 提示：加了规则二之后，新 Leader 当选后旧日志一直不提交</summary>
-
-这是规则二的正常副作用：新 Leader 当选后，如果客户端一直不写新命令，就没有当前任期的日志，旧日志永远提交不了。
-
-实际系统（包括 hashicorp/raft）的解决办法是：**Leader 当选后立刻追加一条"空操作"日志**。它是当前任期的，一旦提交，前面所有旧日志也跟着提交。你可以试着实现一下，不过本课不强制要求。
-</details>
+*工程补充*：如果新 Leader 当选后一直没有客户端写入，旧任期已复制过半的日志会暂时卡在未提交状态。工业实现（如 etcd、HashiCorp Raft）的通用解法是**新 Leader 当选后立刻追加一条当前任期的空操作日志（`no-op`）**，一旦它过半提交，前面所有历史日志瞬间全部累积提交。
 
 ---
 
-## 第 10 课　综合测试
+## 7. Go 并发设计与防坑速查
 
-### 📖 讲解
+### 7.1 项目内全部协程清单
 
-分布式系统的 bug 往往只在**特定的事件顺序**下才会出现，跑一次通过不代表没问题。这一课你要当一回"破坏者"，想办法把自己的 Raft 搞坏。
+| 协程 | 启动位置 | 职责 | 退出条件 |
+|---|---|---|---|
+| `ticker()` | `main.go` / `cluster.start()`（每节点 1 个常驻） | 每 10ms 巡检 `VoteDDL` | `<-n.stopCh` |
+| `applier()` | `NewNode()`（每节点 1 个常驻） | 监听 `applyNotify` 把已提交日志发往 `ApplyCh` | `<-n.stopCh` |
+| `startElection()` | `ticker()` 超时时（短命） | 给每个 peer 派发拉票协程 | 派发完毕立即退出 |
+| 拉票协程 → `startHeartbeat()` | `startElection()`（每 peer 1 个） | 并行发 `RequestVote`；**凑齐多数票的那一个**原地转入 `startHeartbeat` 成为该任期心跳协程 | 回复处理完 / 退位 / 任期变化 / `<-n.stopCh` |
+| 复制/心跳协程 | `sendAppendEntries()`（每轮每 peer 1 个） | 并行发 `AppendEntries`、更新进度或快速回退 | 回复处理完或网络出错 |
 
-### 🛠️ 动手任务 10：测试剧本
+### 7.2 协程之间怎么通信？（消除 Go 并发核心误解）
 
-建议把每个剧本写成一个 Go 测试函数（`go test`），以后每次改代码都能一键回归。
+> **Go 的协程（goroutine）没有 ID，也不按“协程身份”点名通信。** 协程只负责跑代码，**共享对象指针**和 **channel** 才是它们的“见面地点”：
 
-| # | 剧本 | 期望结果 |
-|:---:|---|---|
-| 1 | 3 节点正常运行 10 秒 | 只有一个 Leader，任期不变 |
-| 2 | 反复断开当前 Leader，再连回来，循环 10 次 | 每次都能在 1 秒内选出新 Leader |
-| 3 | 5 节点，随机断开 2 个，持续写入 | 写入持续成功 |
-| 4 | 5 节点，断开 3 个 | 写入不会提交；恢复后提交 |
-| 5 | 5 节点，把 Leader 和 1 个 Follower 隔离到少数派一边，两边都写入，然后恢复 | 少数派那边写的数据被丢弃，多数派那边的保留，最终所有节点一致 |
-| 6 | 在模拟网络里加 **10% 随机丢包**，持续写入 100 条命令 | 所有节点最终应用了相同顺序的 100 条命令 |
-| 7 | 在模拟网络里加**随机延迟 0~50ms**（让消息乱序），重复剧本 6 | 同上 |
-| 8 | 每个剧本连续跑 50 次 | 每次都通过 |
+1. **共享内存 + 互斥锁**：
+   - 同节点内的 `ticker`、拉票协程、心跳协程、以及**其他节点发来 RPC 时直接进入 `Handle*` 的协程**，都共同持有同一个 `*Node` 指针，通过 `n.mu` 排队读写状态。
+   - **跨节点模拟 RPC**：Node 1 的拉票/复制协程通过 `net.nodes[2]` 拿到 Node 2 的 `*Node` 指针，**亲自执行** `node2.Handle*(args)`，加 Node 2 的锁改状态并拿返回值——并不是发消息给 Node 2 的某个协程。
+2. **Channel 传信号**：
+   - `n.stopCh`：利用 **“关闭已打开的 channel 会立刻唤醒所有阻塞在 `<-ch` 的协程”** 这一特性，实现一对多广播退出。
+   - `n.applyNotify`：容量为 1 的缓冲 channel，用来通知 `applier` 醒来消费新提交日志。
+   - `n.ApplyCh`：将有序的 `ApplyMsg` 交付给上层状态机消费者。
 
-**怎么检查"一致"？** 每个节点应用日志时，把"下标 → 命令"记录到一个共享的表里。如果发现两个节点在**同一个下标**上应用了**不同的命令**，就立刻报错。这是 Raft 最核心的安全性保证，一旦违反就说明有严重 bug。
+### 7.3 并发编程四条铁律（Code Review 必查清单）
 
-### 💡 调试方法
-
-1. **日志是你唯一的武器。** 每条打印都带上时间（精确到毫秒）、节点编号、任期、角色。出问题时按时间顺序读，还原事件经过。
-2. **先缩小规模。** 5 节点出错就先在 3 节点上复现。
-3. **对照规则卡片。** 绝大部分 bug 都是 Figure 2 里某条规则没实现，或实现得不完全。本讲义末尾附了中文版，一条一条核对。
-4. **读一读助教写的避坑指南**：[Students' Guide to Raft](https://thesquareplanet.com/blog/students-guide-to-raft/)。里面列出的坑，你很可能已经踩过了。
+1. **绝不持锁做阻塞操作**：发 RPC、写无把握的 channel、`time.Sleep`、打可能重入锁的日志之前，必须先 `Unlock()`。
+2. **重新拿到锁后先验“世界没变”**：解锁发 RPC 期间角色和任期随时可能变化，回来加锁后第一件事检查 `n.Role` 和 `n.CurrentTerm`（以及 `reply.Term`），过期回复直接丢弃。
+3. **跨协程传递的切片必须拷贝**：发送 `Entries` 时必须 `append([]LogEntry(nil), n.Log[next:]...)`，否则后续 `n.Log` 被修改或截断会引发数据竞争。
+4. **每个常驻协程都要可回收**：所有循环监听 `<-n.stopCh`，并在测试中通过 `t.Cleanup(c.stop)` 或 `defer n.Stop()` 自动关闭，防止协程泄漏污染后续测试。
 
 ---
 
-## 毕业与进阶
+## 8. 测试矩阵与常用命令
 
-完成第 10 课，你就真正实现了一个能工作的 Raft。🎉
+本仓库 6 个测试文件共 **46 项测试**，完整覆盖从单元逻辑、崩溃重启恢复到网络分区、丢包乱序的故障压测：
 
-回顾一下你学会了什么：
+| 测试文件 | 覆盖范围 | 代表性测试 |
+|---|---|---|
+| `raft_test.go` | 投票基础规则、网络离线、随机超时、第 5 课选举验收 | `TestElectionPicksOneLeader`、`TestTermStableAfterElection`、`TestLeaderFailover`、`TestOldLeaderStepsDown`、`TestMinorityCannotElect` |
+| `election_test.go` | 第 9 课安全规则一（日志新旧表驱动 + 场景一复现） | `TestHandleRequestVoteUsesLogFreshness`、`TestStaleNodeCannotWinElection` |
+| `replication_test.go` | 日志初始化、`Start`、一致性检查、乱序防删尾、回退修复、快速回退、旧 Leader 脏日志覆盖 | `TestHandleAppendEntriesKeepsNewerTail`、`TestFollowerCatchesUp`、`TestOldLeaderLogsAreDiscarded`、`TestFastRollbackSkipsConflictTerm` |
+| `commit_test.go` | 提交应用、少数派不提交、第 9 课安全规则二（Figure 8） | `TestCommitAndApply`、`TestNoCommitWithoutMajority`、`TestCommitOnlyCurrentTerm` |
+| `persist_test.go` | 内存/文件持久化、防同任期双投、Follower/Leader/全集群崩溃重启、`LeaderID`、单节点集群、回退单调性 | `TestFilePersisterRoundTrip`、`TestRestartPreservesVotedFor`、`TestCrashAndRestartFollower`、`TestCrashAndRestartLeader`、`TestAllNodesCrashAndRestart`、`TestLeaderIDTracking`、`TestSingleNodeCluster` |
+| `scenario_test.go` | 第 10 课综合故障剧本（内置 `applyTracker` 全集群同下标一致性断言） | `TestScenarioLeaderChurn`、`TestScenarioFiveWithTwoDown`、`TestScenarioFiveWithThreeDown`、`TestScenarioMinorityPartition`、`TestScenarioPacketLoss`、`TestScenarioRandomDelay` |
 
-```mermaid
-flowchart LR
-    A["复制状态机"] --> B["Leader + 多数派"]
-    B --> C["任期"]
-    C --> D["选举: 随机超时 + 一任期一票"]
-    D --> E["复制: 一致性检查 + 回退修复"]
-    E --> F["提交: 多数派 + 只提交当前任期"]
-    F --> G["安全: 选举限制"]
+```bash
+go vet ./...                                # 静态检查
+go test -v -count=1 ./...                   # 全量单次运行（禁用测试缓存）
+go test -count=10 -run TestScenario ./...   # 故障剧本 10 轮连续压测
+go test -race ./...                         # 数据竞争检测（需本机开启 cgo / 安装 gcc）
 ```
 
-### 进阶路线
-
-按难度递增，每一项都是一个独立的项目：
-
-1. **持久化**：现在节点重启后什么都不记得。哪些字段必须存盘？什么时候存？（提示：论文 Figure 2 里标了 "Persistent state"。想想如果投完票还没存盘就崩溃了会怎样。）
-2. **加速回退**：`nextIndex` 每次只退一格，日志很长时很慢。能不能让 Follower 在拒绝时告诉 Leader 更多信息，一次跳过一整个任期？（论文 5.3 节末尾）
-3. **换成真实网络**：用 `net/rpc` 或 gRPC，每个节点一个进程。
-4. **在上面搭一个 KV 服务**：真正体会"复制状态机"。思考：读请求也要走日志吗？
-5. **快照**：日志不能无限增长。
-6. **PreVote**：一个断网的节点会不停地给任期加 1，重连后会扰乱整个集群（你在第 5 课可能已经观察到了）。PreVote 怎么解决这个问题？
-7. **成员变更**：怎么安全地增加或删除节点？
-
-> 🎓 **强烈推荐**：[MIT 6.5840 分布式系统课](https://pdos.csail.mit.edu/6.824/)的 Lab 3 就是实现 Raft。它提供了非常严格的测试用例，能帮你找出各种隐藏的 bug。完成本讲义后再去做，会顺利很多。
-
-### 去读工业级源码
-
-你的 `D:\golang练习\raft` 目录里就是 HashiCorp 的工业级实现。读的时候带着这些问题：
-
-| 你实现的部分 | 去哪里看 | 带着什么问题读 |
-|---|---|---|
-| 选举超时与选举 | `raft.go` 的 `runFollower`、`runCandidate`、`electSelf` | 它用 channel 而不是锁 + 轮询，这样做有什么好处？ |
-| 日志复制 | `replication.go` | 它为每个 Follower 开一个 goroutine，还有 pipeline 模式，比你的实现快在哪里？ |
-| 提交 | `commitment.go` | 它怎么高效地计算多数派的 matchIndex？ |
-| 应用 | `fsm.go` | `FSM` 接口和你的 `applyCh` 有什么异同？ |
-| 模拟网络 | `inmem_transport.go` | 和你写的模拟网络对比一下 |
-| 安全性规则 | 搜索 `lastLogTerm`、`noop` | 找到选举限制和"当选后写空日志"的实现 |
-| 和论文的不同 | `docs/divergence.md` | 工业实现为什么要偏离论文？ |
-
 ---
 
-## 附录：Figure 2 中文规则卡片
+## 附录：Raft Figure 2 中文规则速查卡
 
-> 这是论文 Figure 2 的中文意译，是实现时的**唯一依据**。调试时逐条核对。
+> 对照论文 Figure 2（扩展版第 4 页），调试与 Review 时的唯一权威依据。
 
-### 所有节点都要遵守
-
-- 如果 `commitIndex > lastApplied`：`lastApplied` 加 1，把这条日志应用到状态机
-- **铁律**：任何 RPC 的请求或回复中，如果任期 T > `currentTerm`：令 `currentTerm = T`，变成 Follower（并清空 `votedFor`）
+### 所有节点通用
+- 若 `CommitIndex > LastApplied`：`LastApplied++`，将 `Log[LastApplied]` 应用到状态机。
+- **任期铁律**：任何 RPC 请求或回复中若 `T > CurrentTerm`，立刻设 `CurrentTerm = T`、退回 `Follower` 并清空 `VotedFor = -1`。
 
 ### Follower
-
-- 响应候选人和 Leader 的 RPC
-- 选举超时内没收到当前 Leader 的 `AppendEntries`，也没有投票给任何候选人 → 变成候选人
+- 响应来自 Candidate 和 Leader 的 RPC。
+- 选举超时内未收到合法 Leader 的 `AppendEntries`，且未投票给任何 Candidate → 转为 `Candidate`。
 
 ### Candidate
-
-- 一变成候选人就开始选举：任期 +1；投票给自己；重置选举计时器；向所有其他节点发 `RequestVote`
-- 收到多数票 → 成为 Leader
-- 收到新 Leader 的 `AppendEntries`（任期不小于自己）→ 变成 Follower
-- 选举超时 → 开始新一轮选举
+- 转为 Candidate 时立刻执行 4 件事：`CurrentTerm++`、投给自己（`VotedFor = ID`）、重置选举计时器、并发向所有 peer 发送 `RequestVote`。
+- 收到超过半数赞成票 → 成为 `Leader`。
+- 收到任期 ≥ 自己的 `AppendEntries` → 退回 `Follower`。
+- 选举超时未分胜负 → 开启新一轮选举。
 
 ### Leader
+- 当选后立刻向所有 peer 发送首轮 `AppendEntries`（心跳），随后每隔心跳间隔发送。
+- 收到客户端命令：追加到自己日志，提交并应用到状态机后回复客户端。
+- 对每个 peer：若 `lastLogIndex >= NextIndex[peer]`，发送从 `NextIndex[peer]` 开始的日志切片：
+  - 成功：更新 `MatchIndex[peer]` 和 `NextIndex[peer]`；
+  - 因日志不一致失败：回退 `NextIndex[peer]`（支持按 `ConflictTerm`/`ConflictIndex` 快速回退）并重试。
+- 若存在 `N > CommitIndex`，多数节点的 `MatchIndex >= N` **且 `Log[N].Term == CurrentTerm`** → 推进 `CommitIndex = N`。
 
-- 当选后：立刻给所有节点发一轮空的 `AppendEntries`（心跳）；之后定期发送，防止别人超时
-- 收到客户端命令：追加到自己的日志；应用到状态机后再回复客户端
-- 对每个 Follower：如果自己最后一条日志的下标 ≥ `nextIndex`，就从 `nextIndex` 开始发日志
-  - 成功：更新这个 Follower 的 `nextIndex` 和 `matchIndex`
-  - 因日志不一致而失败：`nextIndex` 减 1 后重试
-- 如果存在 N 满足：N > `commitIndex`，多数节点的 `matchIndex ≥ N`，**且 `log[N].Term == currentTerm`**：令 `commitIndex = N`
+### `RequestVote` 接收者
+1. `args.Term < CurrentTerm` → 拒绝（`VoteGranted = false`）。
+2. `VotedFor` 为空或等于 `args.CandidateID`，**且**候选人日志至少和自己一样新（先比 `LastLogTerm`，再比 `LastLogIndex`）→ 同意投票并重置选举计时器。
 
-### RequestVote 的接收者
+### `AppendEntries` 接收者
+1. `args.Term < CurrentTerm` → 拒绝（`Success = false`）。
+2. `PrevLogIndex` 越界，或 `Log[PrevLogIndex].Term != PrevLogTerm` → 拒绝（附带 `ConflictTerm`/`ConflictIndex`）。
+3. 逐条比对已有日志与 `args.Entries`：遇到同下标任期不同时，删除该位置及之后所有条目。
+4. 追加 `args.Entries` 中尚未拥有的新条目。
+5. 若 `args.LeaderCommit > CommitIndex`：令 `CommitIndex = min(args.LeaderCommit, 本次确认一致的最后一条下标)`。
 
-1. 请求的任期 < `currentTerm` → 拒绝
-2. 如果 `votedFor` 为空或者就是这个候选人，**并且**候选人的日志至少和自己一样新 → 投票
+### 生产级扩展方向（进阶参考）
+1. ~~**持久化（Persistence）**~~ ✅ 已实现（见 `persist.go`：`MemoryPersister` + 原子写盘 `FilePersister`，在回复任何 RPC 前持久化 `CurrentTerm`、`VotedFor`、`Log`）。
+2. **当选写 `no-op` 空日志**：新 Leader 上任立刻追加一条当前任期空日志，加速提交旧任期残留日志。
+3. **日志压缩与快照（`InstallSnapshot` RPC）**：防止日志无限增长，让长期宕机节点通过加载快照快速追平。
+4. **PreVote（预投票）**：防止孤立断网节点不断自增 `CurrentTerm`，重连后无故逼退健康 Leader。
+5. **真实网络与 KV 状态机**：将 `Network` 替换为 gRPC / `net/rpc`，在 `ApplyCh` 后接入支持 `(ClientID, SeqNum)` 幂等去重的同步 KV 状态机（等状态机应用后再回复客户端）。
 
-### AppendEntries 的接收者
-
-1. 请求的任期 < `currentTerm` → 拒绝
-2. 自己的日志在 `PrevLogIndex` 处没有条目，或者那里的任期 ≠ `PrevLogTerm` → 拒绝
-3. 已有条目和新条目冲突（同一下标、任期不同）→ 删除这个条目以及之后的所有条目
-4. 追加日志中任何还没有的新条目
-5. 如果 `LeaderCommit > commitIndex`：令 `commitIndex = min(LeaderCommit, 最后一个新条目的下标)`
-
-### 需要持久化的状态（进阶用）
-
-`currentTerm`、`votedFor`、`log[]`：在回复任何 RPC 之前，先写到稳定存储。
-
----
-
-## 参考资料
-
-- 🎮 [Raft 动画演示](https://thesecretlivesofdata.com/raft/)：最先看
-- 🌐 [raft.github.io](https://raft.github.io/)：官网，有可交互的模拟器，可以手动让节点宕机
-- 📄 [Raft 论文（扩展版）](https://raft.github.io/raft.pdf)：第 5 节和 Figure 2 是重点
-- 📝 [Students' Guide to Raft](https://thesquareplanet.com/blog/students-guide-to-raft/)：MIT 助教写的避坑指南
-- 🎓 [MIT 6.5840](https://pdos.csail.mit.edu/6.824/)：Lab 3 Raft
-- 🎬 [Raft 作者 Diego Ongaro 的讲解视频](https://www.youtube.com/watch?v=YbZ3zDzDnrw)
+### 延伸资料
+- 📄 [Raft 论文扩展版（In Search of an Understandable Consensus Algorithm）](https://raft.github.io/raft.pdf)
+- 🎮 [Raft 交互式动画演示](https://thesecretlivesofdata.com/raft/) / [raft.github.io 模拟器](https://raft.github.io/)
+- 📝 [Students' Guide to Raft（MIT 助教避坑指南）](https://thesquareplanet.com/blog/students-guide-to-raft/)
+- 🎓 [MIT 6.5840 Lab 3: Raft](https://pdos.csail.mit.edu/6.824/)

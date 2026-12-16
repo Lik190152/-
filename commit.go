@@ -46,7 +46,7 @@ func (n *Node) applier() {
 }
 
 // applyCommitted 把 (lastApplied, commitIndex] 之间的日志发送到 ApplyCh。
-// 加锁时只拷贝日志和推进 lastApplied，发送在锁外进行。
+// 加锁时只拷贝日志，发送在锁外进行；每条成功送入 ApplyCh 后再更新 LastApplied。
 func (n *Node) applyCommitted() {
 	n.mu.Lock()
 
@@ -69,13 +69,16 @@ func (n *Node) applyCommitted() {
 			Command: entry.Command,
 		})
 	}
-	n.LastApplied = end
-
 	n.mu.Unlock()
 
 	for _, msg := range msgs {
 		select {
 		case n.ApplyCh <- msg:
+			n.mu.Lock()
+			if msg.Index > n.LastApplied {
+				n.LastApplied = msg.Index
+			}
+			n.mu.Unlock()
 		case <-n.stopCh:
 			return
 		}

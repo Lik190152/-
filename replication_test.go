@@ -46,8 +46,8 @@ func TestStartRejectedOnFollower(t *testing.T) {
 	if isLeader || idx != -1 {
 		t.Fatalf("Follower 上 Start = (index=%d, leader=%v), want (-1, false)", idx, isLeader)
 	}
-	if term != 1 {
-		t.Fatalf("Follower 上 Start 返回任期 = %d, want 1", term)
+	if term != 0 {
+		t.Fatalf("Follower 上 Start 返回任期 = %d, want 0", term)
 	}
 	if after := logOf(n); !sameLog(after, before) {
 		t.Fatalf("Follower 拒绝后日志被修改: %+v -> %+v", before, after)
@@ -58,6 +58,7 @@ func TestStartRejectedOnFollower(t *testing.T) {
 func TestStartAppendsOnLeader(t *testing.T) {
 	n := NewNode(1, nil, nil)
 	defer n.Stop()
+	n.CurrentTerm = 1
 	n.Role = Leader // 测试里没有并发，直接设置角色
 
 	idx, term, isLeader := n.Start("x=1")
@@ -245,6 +246,7 @@ func TestSendAppendEntriesBacktracks(t *testing.T) {
 	net.AddNode(leader)
 	net.AddNode(follower)
 
+	leader.CurrentTerm = 1
 	leader.Log = []LogEntry{{Term: 0}, {Term: 1, Command: "a"}, {Term: 1, Command: "b"}}
 	leader.mu.Lock()
 	leader.becomeLeaderLocked()
@@ -429,22 +431,27 @@ func TestFastRollbackSkipsConflictTerm(t *testing.T) {
 	leader.becomeLeaderLocked()
 	leader.mu.Unlock()
 
-	// 第 1 轮：prevIndex=5 冲突（ConflictTerm=2, ConflictIndex=2），Leader 直接跳回 nextIndex=2
-	leader.sendAppendEntries(4)
-	time.Sleep(50 * time.Millisecond)
-
-	leader.mu.Lock()
-	gotNext := leader.NextIndex[2]
-	leader.mu.Unlock()
-	if gotNext != 2 {
-		t.Fatalf("第 1 轮快速回退后 nextIndex = %d, want 2", gotNext)
+	// 先验证 Follower 对冲突点返回精确的 ConflictTerm/ConflictIndex 提示
+	probe := follower.HandleAppendEntries(&AppendEntriesArgs{
+		Term:         4,
+		LeaderID:     1,
+		PrevLogIndex: 5,
+		PrevLogTerm:  4,
+	})
+	if probe.Success || probe.ConflictTerm != 2 || probe.ConflictIndex != 2 {
+		t.Fatalf("冲突提示 = %+v, want Success=false ConflictTerm=2 ConflictIndex=2", probe)
 	}
 
-	// 第 2 轮：从下标 2 一次性覆盖追平
+	// 触发一次发送：第 1 轮回退到 nextIndex=2 后自动立即重试，2 轮 RPC 内追平
 	leader.sendAppendEntries(4)
-	time.Sleep(50 * time.Millisecond)
+	waitUntil(t, 1*time.Second, func() bool {
+		return sameLog(logOf(follower), logOf(leader))
+	})
 
-	if got, want := logOf(follower), logOf(leader); !sameLog(got, want) {
-		t.Fatalf("2 轮后 Follower 日志 = %+v, want %+v", got, want)
+	leader.mu.Lock()
+	gotNext, gotMatch := leader.NextIndex[2], leader.MatchIndex[2]
+	leader.mu.Unlock()
+	if gotNext != 6 || gotMatch != 5 {
+		t.Fatalf("追平后 nextIndex=%d matchIndex=%d, want 6, 5", gotNext, gotMatch)
 	}
 }

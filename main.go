@@ -58,7 +58,7 @@ func main() {
 	fmt.Println("--- 最终状态 ---")
 	for _, n := range nodes {
 		st := n.Snapshot()
-		fmt.Printf("[Node %d] term=%d role=%s commit=%d applied=%d\n",
-			st.ID, st.CurrentTerm, st.Role, st.CommitIndex, st.LastApplied)
+		fmt.Printf("[Node %d] term=%d role=%s leader=%d commit=%d applied=%d\n",
+			st.ID, st.CurrentTerm, st.Role, st.LeaderID, st.CommitIndex, st.LastApplied)
 	}
 }

@@ -63,6 +63,7 @@ type AppendEntriesArgs struct {
 	// 接收方检查：如果 Leader 的 Term 还没我大，
 	// 那说明是个过期的 Leader，直接拒绝。
 	Term         int
+	LeaderID     int // Leader 的节点 ID，方便 Follower 重定向客户端
 	PrevLogIndex int
 	PrevLogTerm  int
 	Entries      []LogEntry
@@ -92,6 +93,8 @@ type Node struct {
 	CurrentTerm int
 	Role        NodeRole      // 当前角色
 	VotedFor    int           // 给谁投了票, -1 表示没投
+	LeaderID    int           // 当前已知的 Leader ID, -1 表示未知
+	persister   Persister     // 持久化存储（CurrentTerm / VotedFor / Log）
 	mu          sync.Mutex    // 并发安全
 	VoteDDL     time.Time     // 选举截止时间
 	net         *Network      // 用来发送 RPC
@@ -115,14 +118,15 @@ type NodeState struct {
 	CurrentTerm int
 	Role        NodeRole
 	VotedFor    int
+	LeaderID    int
 	CommitIndex int
 	LastApplied int
 }
 
 // String 返回便于阅读的状态描述。
 func (s NodeState) String() string {
-	return fmt.Sprintf("[Node %d] Term: %d | Role: %s | VotedFor: %d",
-		s.ID, s.CurrentTerm, s.Role, s.VotedFor)
+	return fmt.Sprintf("[Node %d] Term: %d | Role: %s | VotedFor: %d | LeaderID: %d",
+		s.ID, s.CurrentTerm, s.Role, s.VotedFor, s.LeaderID)
 }
 
 // Snapshot 在锁内取出当前状态，返回后不再持有锁。
@@ -146,18 +150,27 @@ func (n *Node) stateLocked() NodeState {
 		CurrentTerm: n.CurrentTerm,
 		Role:        n.Role,
 		VotedFor:    n.VotedFor,
+		LeaderID:    n.LeaderID,
 		CommitIndex: n.CommitIndex,
 		LastApplied: n.LastApplied,
 	}
 }
 
-// NewNode 创建一个处于 Follower 状态的节点；peers 不包含自己。
+// NewNode 创建一个带默认内存持久化器的 Follower 节点；peers 不包含自己。
 func NewNode(id int, peers []int, net *Network) *Node {
+	return NewNodeWithPersister(id, peers, net, NewMemoryPersister())
+}
+
+// NewNodeWithPersister 创建一个接入指定 Persister 的 Follower 节点；
+// 若 persister 中已有历史状态，会自动恢复 CurrentTerm、VotedFor 和 Log。
+func NewNodeWithPersister(id int, peers []int, net *Network, p Persister) *Node {
 	n := &Node{
 		ID:          id,
-		CurrentTerm: 1,
+		CurrentTerm: 0,
 		Role:        Follower,
 		VotedFor:    -1,
+		LeaderID:    -1,
+		persister:   p,
 		net:         net,
 		peers:       peers,
 		stopCh:      make(chan struct{}),
@@ -167,6 +180,7 @@ func NewNode(id int, peers []int, net *Network) *Node {
 		ApplyCh:     make(chan ApplyMsg, 256),
 		applyNotify: make(chan struct{}, 1),
 	}
+	n.readPersistLocked()
 	go n.applier()
 	return n
 }

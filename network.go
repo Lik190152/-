@@ -13,11 +13,10 @@ import (
 
 // Network 保存节点注册表和可达性，并负责投递 RPC。
 type Network struct {
-	mu      sync.RWMutex
-	nodes   map[int]*Node
-	offline map[int]bool
-	group   map[int]int // 分区编号：只有同组的节点才能互相通信
-
+	mu       sync.RWMutex
+	nodes    map[int]*Node
+	offline  map[int]bool
+	group    map[int]int   // 分区编号：只有同组的节点才能互相通信
 	dropRate float64       // 丢包率，0 表示不丢包
 	minDelay time.Duration // 最小网络延迟
 	maxDelay time.Duration // 最大网络延迟
